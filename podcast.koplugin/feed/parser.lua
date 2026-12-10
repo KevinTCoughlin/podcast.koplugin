@@ -82,12 +82,51 @@ local CHANNEL_TEXT_FIELDS = {
     ["link"] = "page_url",
 }
 
+--- Strips surrounding whitespace; nil for nil or all-whitespace text.
+-- Written as two finds rather than gsub("%s+$", ""), which restarts its scan at
+-- every character of an interior whitespace run and so goes quadratic on one.
 local function trim(text)
     if not text then return nil end
-    text = text:gsub("^%s+", ""):gsub("%s+$", "")
-    if text == "" then return nil end
-    return text
+    local first = text:find("%S")
+    if not first then return nil end
+    return text:sub(first, text:match(".*()%S"))
 end
+
+--- A field that must be a plain non-negative whole number. tonumber alone
+-- accepts "nan", "inf", "1e999" and "0x10", none of which a publisher means.
+local function whole_number(text)
+    local digits = text and text:match("^%s*(%d+)%s*$")
+    return digits and tonumber(digits) or nil
+end
+
+--- "p" for both "p" and "xhtml:p".
+local function local_name(name)
+    return name:match("[^:]*$")
+end
+
+--- Elements whose text is prose, and may therefore carry markup: Atom's
+-- type="xhtml" (a <div> child, by definition), or inline HTML that was not
+-- wrapped in CDATA. Inside one of these, a child element contributes its text
+-- to the field being read rather than replacing it.
+local PROSE_FIELDS = {
+    ["title"] = true,
+    ["description"] = true,
+    ["summary"] = true,
+    ["subtitle"] = true,
+    ["content"] = true,
+    ["content:encoded"] = true,
+    ["itunes:summary"] = true,
+    ["itunes:subtitle"] = true,
+}
+
+--- Elements that are never markup inside prose, so that a field a broken feed
+-- leaves unclosed cannot swallow the episode or its audio.
+local STRUCTURAL = {
+    ["item"] = true,
+    ["entry"] = true,
+    ["enclosure"] = true,
+    ["media:content"] = true,
+}
 
 --- Collapses show-notes HTML to something displayable in a list.
 -- Not a sanitiser and not trying to be: it strips tags, decodes what the tag
@@ -97,7 +136,9 @@ function Parser.strip_html(text)
     local stripped = text
         :gsub("<br%s*/?>", "\n")
         :gsub("</p>", "\n\n")
-        :gsub("<[^>]*>", "")
+        -- [^<>] rather than [^>]: with only the latter, every "<" that has no
+        -- ">" after it rescans to the end of the text, which is quadratic.
+        :gsub("<[^<>]*>", "")
     stripped = Xml.decode_entities(stripped)
     return trim((stripped:gsub("[ \t]+", " "):gsub("\n%s*\n%s*\n+", "\n\n")))
 end
@@ -130,14 +171,14 @@ local function finish_episode(raw, opts)
         mime = raw.mime,
         -- Content-Length as advertised. Trusted for display only: publishers
         -- get it wrong, and the downloader uses the real response.
-        size = tonumber(raw.length),
+        size = whole_number(raw.length),
         duration = duration,
         published = published,
         published_raw = raw.published_raw,
         subtitle = trim(raw.subtitle),
         description = description,
-        episode_number = tonumber(raw.episode_number),
-        season = tonumber(raw.season),
+        episode_number = whole_number(raw.episode_number),
+        season = whole_number(raw.season),
         explicit = (raw.explicit or ""):lower() == "yes" or raw.explicit == "true",
         page_url = raw.page_url,
         author = trim(raw.author),
@@ -171,6 +212,8 @@ function Parser.parse(document, opts)
     local item = nil
     local current_tag = nil
     local text_chunks = nil
+    -- Elements open inside the prose field being collected (see PROSE_FIELDS).
+    local markup_depth = 0
     local depth_in_item = 0
     local saw_feed_root = false
     local episode_opts = { feed_url = opts.feed_url or opts.base_url, now = opts.now }
@@ -194,12 +237,21 @@ function Parser.parse(document, opts)
             }
         end
 
-        if event.type == "open" then
+        if event.type == "open" and text_chunks and not STRUCTURAL[name]
+            and (markup_depth > 0 or PROSE_FIELDS[current_tag]) then
+            -- Markup inside show notes or a title: keep collecting its text,
+            -- with the line breaks the markup implied, as strip_html makes them.
+            markup_depth = markup_depth + 1
+            if local_name(name) == "br" then text_chunks[#text_chunks + 1] = "\n" end
+        elseif event.type == "open" then
+            markup_depth = 0
             if name == "rss" or name == "feed" or name == "rdf:rdf" then
                 saw_feed_root = true
 
             elseif name == "item" or name == "entry" then
                 item = {}
+                -- An item boundary ends any field left unclosed by a broken feed.
+                current_tag, text_chunks = nil, nil
                 depth_in_item = 0
 
             elseif name == "enclosure" then
@@ -255,7 +307,9 @@ function Parser.parse(document, opts)
             else
                 current_tag, text_chunks = name, {}
             end
+        end
 
+        if event.type == "open" then
             if item then depth_in_item = depth_in_item + 1 end
 
         elseif event.type == "text" then
@@ -266,9 +320,17 @@ function Parser.parse(document, opts)
                 local episode = finish_episode(item or {}, episode_opts)
                 if episode then episodes[#episodes + 1] = episode end
                 item = nil
+                current_tag, text_chunks, markup_depth = nil, nil, 0
                 if opts.max_episodes and #episodes >= opts.max_episodes then
                     break
                 end
+
+            elseif markup_depth > 0 and name ~= current_tag then
+                -- The close of an element nested in prose. A stray one, like
+                -- HTML's bare <br>, never closes; the field's own close below
+                -- ends the collection whatever the depth.
+                markup_depth = markup_depth - 1
+                if local_name(name) == "p" then text_chunks[#text_chunks + 1] = "\n\n" end
 
             elseif current_tag == name
                 or (current_tag == "image_url" and name == "url") then
@@ -290,7 +352,7 @@ function Parser.parse(document, opts)
                         end
                     end
                 end
-                current_tag, text_chunks = nil, nil
+                current_tag, text_chunks, markup_depth = nil, nil, 0
             end
 
             if item then depth_in_item = depth_in_item - 1 end
@@ -324,21 +386,45 @@ local function html_attributes(source)
     local attrs = {}
     local position = 1
     while true do
-        local name_start, name_end, name = source:find("([%w:_%-]+)%s*=%s*", position)
+        -- The name and the "=" are found in two steps: one pattern for both
+        -- rescans a long "="-less word from each of its characters in turn.
+        local name_start, word_end = source:find("[%w:_%-]+", position)
         if not name_start then break end
-        local value
-        local quote = source:sub(name_end + 1, name_end + 1)
-        if quote == '"' or quote == "'" then
-            local close = source:find(quote, name_end + 2, true)
-            value = source:sub(name_end + 2, (close or #source + 1) - 1)
-            position = (close or #source) + 1
+        local name = source:sub(name_start, word_end)
+        local _, name_end = source:find("^%s*=%s*", word_end + 1)
+        if not name_end then
+            position = word_end + 1
         else
-            value = source:match("^[^%s>]+", name_end + 1) or ""
-            position = name_end + 1 + #value
+            local value
+            local quote = source:sub(name_end + 1, name_end + 1)
+            if quote == '"' or quote == "'" then
+                local close = source:find(quote, name_end + 2, true)
+                value = source:sub(name_end + 2, (close or #source + 1) - 1)
+                position = (close or #source) + 1
+            else
+                value = source:match("^[^%s>]+", name_end + 1) or ""
+                position = name_end + 1 + #value
+            end
+            attrs[name:lower()] = Xml.decode_entities(value)
         end
-        attrs[name:lower()] = Xml.decode_entities(value)
     end
     return attrs
+end
+
+--- Iterates over the attribute text of each `<tag ...>` in an HTML page,
+-- `tag_pattern` being the case-insensitive name. Stops at the first tag with no
+-- closing ">", where a gmatch over "<tag%s([^>]*)>" would instead rescan to the
+-- end of the page from every remaining "<tag".
+local function html_tags(html, tag_pattern)
+    local position = 1
+    return function()
+        local _, open_end = html:find("<" .. tag_pattern .. "%s", position)
+        if not open_end then return nil end
+        local close = html:find(">", open_end + 1, true)
+        if not close then return nil end
+        position = close + 1
+        return html:sub(open_end + 1, close - 1)
+    end
 end
 
 --- Finds the feed a web page advertises, for when someone pastes a show's
@@ -348,15 +434,15 @@ end
 function Parser.discover(html, base_url)
     if type(html) ~= "string" then return nil end
     local base = base_url
-    local base_tag = html:match("<[Bb][Aa][Ss][Ee]%s([^>]*)>")
+    local base_tag = html_tags(html, "[Bb][Aa][Ss][Ee]")()
     if base_tag then
         local href = html_attributes(base_tag).href
         if href then base = Url.resolve(base_url, href) end
     end
-    for tag in html:gmatch("<[Ll][Ii][Nn][Kk]%s([^>]*)>") do
+    for tag in html_tags(html, "[Ll][Ii][Nn][Kk]") do
         local attrs = html_attributes(tag)
         local rel = " " .. (attrs.rel or ""):lower():gsub("%s+", " ") .. " "
-        local mime = (attrs.type or ""):lower():gsub("^%s+", ""):gsub("%s*;.*$", ""):gsub("%s+$", "")
+        local mime = trim((attrs.type or ""):lower():match("^[^;]*")) or ""
         if rel:find(" alternate ", 1, true) and FEED_TYPES[mime] and attrs.href
             and attrs.href:find("%S") then
             return Url.resolve(base, attrs.href)

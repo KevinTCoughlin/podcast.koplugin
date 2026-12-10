@@ -50,6 +50,25 @@
   within its feed. Existing guid-only state migrates to the first feed that
   asks for it. Download file names gain a short per-feed prefix.
 
+### Fixed
+Found by fuzzing the parsers, the library and the vendored mpv control script.
+- Download file names also carry a tag of the whole guid. Sanitising and
+  truncating made "日本" and "中国", "ep/1" and "ep?1", and long guids sharing
+  their last 96 bytes all name one file: the second download resumed onto the
+  first's audio, and forgetting either deleted both. Finished downloads keep
+  the path the library stored for them; forgetting one no longer deletes a
+  file another episode still records as its own.
+- Atom `type="xhtml"` content, summaries and titles, and inline HTML outside
+  CDATA, are kept instead of being dropped at the first child element.
+- Durations, enclosure lengths, episode and season numbers must be plain
+  numbers: "nan" showed as "-9223372036854775808:…" and length="inf" as
+  "inf MB". `&#1e5;` and `&#0x41;` are no longer decoded as characters.
+- koaudio's mpv control script replaces control characters in status values,
+  so an ICY title containing "\nstate=error" no longer flips the player state.
+- Trimming, tag stripping, attribute parsing, feed discovery, URL resolution
+  and `curl -D` header parsing are linear; whitespace runs, unclosed `<` or a
+  long `=`-less attribute name each took seconds on 40k-character input.
+
 ### Not yet
 - Only the mpv audio backend exists, so playback does not work on any e-reader.
   Everything else — subscribing, refreshing, downloading — does.

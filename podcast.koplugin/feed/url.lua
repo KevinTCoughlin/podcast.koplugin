@@ -77,9 +77,19 @@ end
 -- reference is dropped, since feeds pad URLs with newlines often enough. If
 -- the base is missing or itself relative, the reference is returned as is:
 -- there is nothing better to resolve it against.
+--- Strips surrounding whitespace. Not gsub("%s+$", ""): that restarts at each
+-- character of an interior whitespace run, which is quadratic in its length.
+local function trim(text)
+    local first = text:find("%S")
+    if not first then return "" end
+    return text:sub(first, text:match(".*()%S"))
+end
+
+Url.trim = trim
+
 function Url.resolve(base, reference)
     if not reference then return nil end
-    reference = reference:gsub("^%s+", ""):gsub("%s+$", "")
+    reference = trim(reference)
     if not base or base == "" then return reference end
 
     local r_scheme, r_authority, r_path, r_query, r_fragment = Url.split(reference)

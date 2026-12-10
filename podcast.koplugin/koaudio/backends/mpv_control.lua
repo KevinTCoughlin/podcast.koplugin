@@ -23,6 +23,14 @@ local command_path = os.getenv("KOAUDIO_COMMAND")
 
 local last_seq = 0
 
+--- A value for the key=value status file. Stream metadata (ICY titles above
+-- all) and error strings come from the network: a newline in one would start a
+-- line of its own, so "\nstate=error" in a station's title flips the player's
+-- state. Control characters become spaces.
+local function clean(value)
+    return (tostring(value or ""):gsub("%c", " "))
+end
+
 local function write_status()
     if not status_path then return end
     local metadata = mp.get_property_native("metadata") or {}
@@ -39,16 +47,16 @@ local function write_status()
     end
 
     local lines = {
-        "state=" .. state,
-        "title=" .. (metadata["icy-title"] or metadata["title"] or ""),
-        "artist=" .. (metadata["artist"] or ""),
-        "name=" .. (metadata["icy-name"] or ""),
-        "codec=" .. (mp.get_property("audio-codec-name") or ""),
-        "bitrate=" .. tostring(math.floor((mp.get_property_number("audio-bitrate") or 0) / 1000)),
-        "volume=" .. tostring(math.floor(mp.get_property_number("volume") or 0)),
-        "elapsed=" .. tostring(math.floor(mp.get_property_number("time-pos") or 0)),
-        "duration=" .. tostring(math.floor(mp.get_property_number("duration") or 0)),
-        "seq=" .. tostring(last_seq),
+        "state=" .. clean(state),
+        "title=" .. clean(metadata["icy-title"] or metadata["title"]),
+        "artist=" .. clean(metadata["artist"]),
+        "name=" .. clean(metadata["icy-name"]),
+        "codec=" .. clean(mp.get_property("audio-codec-name")),
+        "bitrate=" .. clean(math.floor((mp.get_property_number("audio-bitrate") or 0) / 1000)),
+        "volume=" .. clean(math.floor(mp.get_property_number("volume") or 0)),
+        "elapsed=" .. clean(math.floor(mp.get_property_number("time-pos") or 0)),
+        "duration=" .. clean(math.floor(mp.get_property_number("duration") or 0)),
+        "seq=" .. clean(last_seq),
     }
 
     local tmp = status_path .. ".tmp"
@@ -114,7 +122,8 @@ mp.register_event("end-file", function(event)
     local reason = (event and event.error) or ""
     local f = io.open(status_path .. ".tmp", "w")
     if f then
-        f:write("state=", state, "\nerror=", reason, "\nseq=", tostring(last_seq), "\n")
+        f:write("state=", clean(state), "\nerror=", clean(reason),
+            "\nseq=", clean(last_seq), "\n")
         f:close()
         os.rename(status_path .. ".tmp", status_path)
     end

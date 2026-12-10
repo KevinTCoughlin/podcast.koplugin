@@ -381,3 +381,101 @@ describe("Parser.discover", function()
         assert_.nil_(Parser.discover(nil, PAGE))
     end)
 end)
+
+describe("Parser fuzz findings", function()
+    local function atom_entry(body)
+        return Parser.parse([[<feed xmlns="http://www.w3.org/2005/Atom"><title>S</title><entry>
+            <title>E1</title><link rel="enclosure" href="http://h/1.mp3" type="audio/mpeg"/>]]
+            .. body .. "</entry></feed>")
+    end
+
+    it("keeps Atom type=xhtml content", function()
+        local feed = atom_entry([[<content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Full show <b>notes</b></p> here</div></content>]])
+        assert_.equal("Full show notes\n\n here", feed.episodes[1].description)
+    end)
+
+    it("keeps Atom type=xhtml summary and title", function()
+        local feed = atom_entry([[<summary type="xhtml"><div>Short <a href="http://x/">summary</a></div></summary>]])
+        assert_.equal("Short summary", feed.episodes[1].description)
+        feed = Parser.parse([[<feed><entry><title type="xhtml"><div>Big <i>news</i></div></title>
+            <link rel="enclosure" href="http://h/1.mp3"/></entry></feed>]])
+        assert_.equal("Big news", Parser.strip_html(feed.episodes[1].title))
+    end)
+
+    it("keeps inline HTML outside CDATA, including a bare <br>", function()
+        local feed = Parser.parse([[<rss><channel><title>S</title><description>The <b>best</b> show</description>
+            <item><title>Ep <em>one</em></title><description>Hello<br>world <i>again</i></description>
+            <enclosure url="http://h/1.mp3" type="audio/mpeg"/></item></channel></rss>]])
+        assert_.equal("The best show", feed.channel.description)
+        assert_.equal("Hello\nworld again", feed.episodes[1].description)
+        assert_.equal("Ep one", feed.episodes[1].title)
+    end)
+
+    it("does not let markup nested in a field swallow the rest of the item", function()
+        local feed = Parser.parse(rss(nil, [[<item><title>T</title>
+            <description>a<p>b</p></description><guid>g-1</guid>
+            <enclosure url="http://h/1.mp3" type="audio/mpeg"/></item>]]))
+        assert_.equal("g-1", feed.episodes[1].guid)
+        assert_.equal("http://h/1.mp3", feed.episodes[1].url)
+    end)
+
+    it("ends a prose field left unclosed at the next item", function()
+        local feed = Parser.parse([[<rss><channel><title>S</title><description>Broken <b>notes
+            <item><title>Ep</title><enclosure url="http://h/1.mp3" type="audio/mpeg"/></item>
+            </channel></rss>]])
+        assert_.len(1, feed.episodes)
+        assert_.equal("Ep", feed.episodes[1].title)
+        assert_.equal("http://h/1.mp3", feed.episodes[1].url)
+
+        feed = Parser.parse(rss(nil, [[<item><title>Ep</title><description>Unclosed <b>notes
+            <enclosure url="http://h/2.mp3" type="audio/mpeg"/></item>]]))
+        assert_.equal("http://h/2.mp3", feed.episodes[1].url)
+    end)
+
+    it("ignores a non-finite or non-numeric duration, length, episode and season", function()
+        local feed = Parser.parse(rss(nil, [[<item><title>T</title>
+            <itunes:duration>nan</itunes:duration><itunes:episode>1e2</itunes:episode>
+            <itunes:season>inf</itunes:season>
+            <enclosure url="http://h/1.mp3" type="audio/mpeg" length="inf"/></item>]]))
+        local episode = feed.episodes[1]
+        assert_.nil_(episode.duration)
+        assert_.nil_(episode.size)
+        assert_.nil_(episode.episode_number)
+        assert_.nil_(episode.season)
+        assert_.equal(29360128, Parser.parse(rss(nil, FULL_ITEM)).episodes[1].size)
+    end)
+
+    local ws = string.rep(" ", 40000)
+
+    it("trims a title with a long whitespace run in linear time", function()
+        assert_.quick("trim", function()
+            local feed = Parser.parse("<rss><channel><title> a" .. ws .. "b </title></channel></rss>")
+            assert_.equal("a" .. ws .. "b", feed.channel.title)
+        end)
+    end)
+
+    it("strips many unclosed < in linear time", function()
+        assert_.quick("strip_html", function()
+            Parser.strip_html(string.rep("<", 40000))
+        end)
+        assert_.equal("a b", Parser.strip_html("a <i>b</i>"))
+    end)
+
+    it("reads HTML attributes after a long =-less word in linear time", function()
+        assert_.quick("html_attributes", function()
+            assert_.equal("http://h/f.xml", Parser.discover('<link ' .. string.rep("a", 40000)
+                .. ' rel=alternate type="application/rss+xml" href="f.xml">', "http://h/"))
+        end)
+    end)
+
+    it("scans many unclosed <link in linear time", function()
+        assert_.quick("discover", function()
+            assert_.nil_(Parser.discover(string.rep("<link ", 8000), "http://h/"))
+        end)
+    end)
+
+    it("still reads a feed type with parameters and padding", function()
+        assert_.equal("http://h/f.xml", Parser.discover(
+            '<link rel="alternate" type=" application/RSS+xml ; charset=utf-8 " href="f.xml">', "http://h/"))
+    end)
+end)

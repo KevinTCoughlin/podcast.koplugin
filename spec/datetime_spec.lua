@@ -88,3 +88,23 @@ describe("DateTime.format_duration", function()
         assert_.nil_(DateTime.format_duration(nil))
     end)
 end)
+
+describe("DateTime fuzz findings", function()
+    it("rejects durations tonumber reads but no publisher means", function()
+        for _, text in ipairs{ "nan", "inf", "-inf", "1e999", "0x10", "1e3", "-5", "1:nan", "99999999999999999999" } do
+            assert_.nil_(DateTime.parse_duration(text), text)
+        end
+    end)
+
+    it("still reads plain and fractional durations", function()
+        assert_.equal(3723, DateTime.parse_duration(" 1:02:03 "))
+        assert_.equal(62, DateTime.parse_duration("62.5"))
+        assert_.equal(723, DateTime.parse_duration("12:03.25"))
+    end)
+
+    it("formats nothing for a non-finite duration", function()
+        assert_.nil_(DateTime.format_duration(0 / 0))
+        assert_.nil_(DateTime.format_duration(math.huge))
+        assert_.nil_(DateTime.format_duration("nan"))
+    end)
+end)

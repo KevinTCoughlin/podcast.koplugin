@@ -270,3 +270,58 @@ describe("Library redirects and conditional refresh", function()
         assert_.equal('"1"', library:find(OLD).etag)
     end)
 end)
+
+describe("Library download paths (fuzz findings)", function()
+    local FEED = "http://x/feed"
+
+    local function distinct(guid_a, guid_b)
+        local library = fresh_library()
+        local a = library:episode_path(episode{ guid = guid_a, feed_url = FEED })
+        local b = library:episode_path(episode{ guid = guid_b, feed_url = FEED })
+        assert_.truthy(a ~= b, guid_a .. " and " .. guid_b .. " share " .. a)
+    end
+
+    it("gives guids that sanitise alike different files", function()
+        distinct("日本", "中国")
+        distinct("ep/1", "ep?1")
+    end)
+
+    it("gives long guids that share their last 96 bytes different files", function()
+        local tail = string.rep("x", 96)
+        distinct("https://a.example/1/" .. tail, "https://a.example/2/" .. tail)
+    end)
+
+    it("keeps a readable, bounded, sanitised name", function()
+        local path = fresh_library():episode_path(episode{ guid = string.rep("é/", 200), feed_url = FEED })
+        local name = path:match("[^/]+$")
+        assert_.truthy(#name < 128, name)
+        assert_.falsy(name:find("[^%w%-%._]"), name)
+    end)
+
+    it("finds a download made under the old naming through its stored path", function()
+        local library, dir = fresh_library()
+        os.execute("mkdir -p '" .. dir .. "/episodes'")
+        local old = dir .. "/episodes/6e770aa3-guid-1.mp3"
+        local handle = io.open(old, "w"); handle:write("x"); handle:close()
+        library:mark_downloaded(episode{ feed_url = FEED }, old, 1)
+        assert_.truthy(library:is_downloaded(episode{ feed_url = FEED }))
+    end)
+
+    it("does not delete a file another episode still records as its download", function()
+        -- Two episodes downloaded to one file before the guid was tagged.
+        local library, dir = fresh_library()
+        os.execute("mkdir -p '" .. dir .. "/episodes'")
+        local shared = dir .. "/episodes/6e770aa3-______.mp3"
+        local handle = io.open(shared, "w"); handle:write("x"); handle:close()
+        local a, b = episode{ guid = "日本", feed_url = FEED }, episode{ guid = "中国", feed_url = FEED }
+        library:mark_downloaded(a, shared, 1)
+        library:mark_downloaded(b, shared, 1)
+
+        library:forget_download(b)
+        assert_.falsy(library:is_downloaded(b))
+        assert_.truthy(library:is_downloaded(a))
+
+        library:forget_download(a)
+        assert_.nil_(io.open(shared, "r"))
+    end)
+end)
