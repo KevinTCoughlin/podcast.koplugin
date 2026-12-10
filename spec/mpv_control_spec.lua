@@ -1,0 +1,62 @@
+-- koaudio/backends/mpv_control.lua runs inside mpv, so it is loaded here with a
+-- stub of mpv's `mp` API and its status file read back the way the KOReader
+-- side reads it.
+local Util = require("koaudio.util")
+
+local here = debug.getinfo(1, "S").source:match("^@(.*)/[^/]+$") or "."
+local SCRIPT = here .. "/../podcast.koplugin/koaudio/backends/mpv_control.lua"
+local STATUS = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-mpv-" .. tostring(os.time()) .. ".status"
+
+--- Loads the control script against `metadata`; returns its event handlers.
+local function load_control(metadata)
+    local events = {}
+    local mp = {
+        get_property_native = function() return metadata end,
+        get_property_bool = function() return false end,
+        get_property = function() return "flac" end,
+        get_property_number = function() return 0 end,
+        set_property_bool = function() end,
+        set_property_number = function() end,
+        commandv = function() end,
+        observe_property = function() end,
+        add_periodic_timer = function() end,
+        register_event = function(name, handler) events[name] = handler end,
+    }
+    local fake_os = setmetatable({
+        getenv = function(name) if name == "KOAUDIO_STATUS" then return STATUS end end,
+    }, { __index = os })
+    local chunk = assert(loadfile(SCRIPT))
+    setfenv(chunk, setmetatable({ mp = mp, os = fake_os }, { __index = _G }))
+    chunk()
+    return events
+end
+
+local function read_status()
+    local content = Util.read_file(STATUS)
+    os.remove(STATUS)
+    local _, state_lines = content:gsub("%f[^\n%z]state=", "")
+    return Util.parse_status(content), state_lines
+end
+
+describe("mpv_control status file", function()
+    it("keeps a newline in stream metadata from adding a line", function()
+        -- Confirmed against real mpv: an ICY title of "Song\nstate=error"
+        -- flipped the player to error.
+        load_control({ ["icy-title"] = "Song A\nstate=error\r\nerror=injected" })
+        local status, state_lines = read_status()
+        assert_.equal("playing", status.state)
+        assert_.equal(1, state_lines)
+        assert_.nil_(status.error)
+        assert_.equal("Song A state=error  error=injected", status.title)
+    end)
+
+    it("keeps a newline in an end-file error from adding a line", function()
+        local events = load_control({})
+        os.remove(STATUS)
+        events["end-file"]({ reason = "error", error = "broken\nstate=stopped" })
+        local status, state_lines = read_status()
+        assert_.equal("error", status.state)
+        assert_.equal(1, state_lines)
+        assert_.equal("broken state=stopped", status.error)
+    end)
+end)

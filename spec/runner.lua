@@ -55,6 +55,17 @@ function Runner.assert.equal(expected, actual, message)
     end
 end
 
+--- Fails when `body` takes half a second or more of CPU. For inputs a linear
+-- implementation handles in milliseconds and a quadratic one in seconds.
+function Runner.assert.quick(label, body)
+    local started = os.clock()
+    body()
+    local elapsed = os.clock() - started
+    if elapsed >= 0.5 then
+        fail(label .. " is not linear", "< 0.5 s", string.format("%.2f s", elapsed))
+    end
+end
+
 function Runner.assert.truthy(value, message)
     if not value then fail(message or "expected truthy", "truthy", value) end
 end

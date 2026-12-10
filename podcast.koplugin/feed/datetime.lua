@@ -101,6 +101,9 @@ function DateTime.parse(text)
     return DateTime.parse_rfc822(text) or DateTime.parse_iso8601(text)
 end
 
+--- Longer than any episode; beyond it a duration is garbage, not a long show.
+local MAX_DURATION = 100 * 365 * 86400
+
 --- Parses an iTunes duration: "3723", "62:03" or "1:02:03" -- all three are
 -- legal per Apple's spec and all three occur.
 function DateTime.parse_duration(text)
@@ -110,21 +113,29 @@ function DateTime.parse_duration(text)
 
     local parts = {}
     for part in text:gmatch("[^:]+") do
-        local number = tonumber(part)
-        if not number then return nil end
-        parts[#parts + 1] = math.floor(number)
+        -- Digits with an optional fraction, and nothing else: tonumber would
+        -- also take "nan", "inf", "1e999" and "0x1F", and a NaN or infinite
+        -- duration formats as "-9223372036854775808:...".
+        if not (part:match("^%d+%.?%d*$") or part:match("^%.%d+$")) then return nil end
+        parts[#parts + 1] = math.floor(tonumber(part))
     end
 
-    if #parts == 1 then return parts[1] end
-    if #parts == 2 then return parts[1] * 60 + parts[2] end
-    if #parts == 3 then return parts[1] * 3600 + parts[2] * 60 + parts[3] end
-    return nil
+    local seconds
+    if #parts == 1 then seconds = parts[1]
+    elseif #parts == 2 then seconds = parts[1] * 60 + parts[2]
+    elseif #parts == 3 then seconds = parts[1] * 3600 + parts[2] * 60 + parts[3]
+    else return nil end
+    -- A long enough digit string is still out of range for "%d"; no episode
+    -- runs for a century.
+    if seconds >= MAX_DURATION then return nil end
+    return seconds
 end
 
 --- "1:02:03" / "12:03" for display.
 function DateTime.format_duration(seconds)
     seconds = tonumber(seconds)
-    if not seconds or seconds <= 0 then return nil end
+    -- The comparisons are false for NaN, so it is rejected along with the rest.
+    if not (seconds and seconds > 0 and seconds < MAX_DURATION) then return nil end
     local hours = math.floor(seconds / 3600)
     local minutes = math.floor((seconds % 3600) / 60)
     local remainder = math.floor(seconds % 60)

@@ -324,8 +324,20 @@ Library.feed_tag = feed_tag
 --- Where an episode's audio lives once downloaded. Derived from the feed and
 -- guid so it is stable across refreshes, and sanitised because a guid is
 -- publisher-supplied and may contain anything at all -- including `../`.
+--
+-- Sanitising and truncating lose information: "ep/1" and "ep?1" both become
+-- "ep_1", every non-ASCII guid of the same length looks alike, and two long
+-- guids can share their last 96 bytes. So the name carries a tag of the whole
+-- guid as well, and the readable part is only a hint for someone browsing the
+-- folder. Without it, the second episode's download resumed onto the first's
+-- file and forgetting either deleted both.
+--
+-- Only the download step asks for this path; once complete, the path is stored
+-- in the episode's state and read back from there. Downloads made under the
+-- old naming therefore keep working unchanged.
 function Library:episode_path(episode)
-    local stem = tostring(episode.guid or episode.url)
+    local identity = tostring(episode.guid or episode.url)
+    local stem = feed_tag(identity) .. "-" .. identity
         :gsub("[^%w%-%._]", "_")
         :sub(-96)
     if episode.feed_url then stem = feed_tag(episode.feed_url) .. "-" .. stem end
@@ -350,10 +362,28 @@ function Library:mark_downloaded(episode, path, size)
     state.downloaded_at = os.time()
 end
 
+--- Whether any episode other than `own` records `path` as its download.
+-- Downloads made before episode_path tagged the guid can share a file.
+local function shared_download(self, path, own)
+    local function in_table(states)
+        for _, state in pairs(states or {}) do
+            if state ~= own and state.path == path then return true end
+        end
+        return false
+    end
+    if in_table(self.data.episode_state) then return true end
+    for _, states in pairs(self.data.episodes_by_feed) do
+        if in_table(states) then return true end
+    end
+    return false
+end
+
 function Library:forget_download(episode)
     local state = lookup(self, episode)
     if not state then return end
-    if state.path then os.remove(state.path) end
+    if state.path and not shared_download(self, state.path, state) then
+        os.remove(state.path)
+    end
     state.path, state.size, state.downloaded_at = nil, nil, nil
 end
 

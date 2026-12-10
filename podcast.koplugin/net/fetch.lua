@@ -89,7 +89,7 @@ function Fetch.parse_cache_control(value, age)
     value = tostring(value):lower()
     local max_age, no_cache, no_store
     for directive in value:gmatch("[^,]+") do
-        directive = directive:gsub("^%s+", ""):gsub("%s+$", "")
+        directive = Url.trim(directive)
         local seconds = directive:match('^max%-age%s*=%s*"?(%d+)"?$')
         if seconds then
             max_age = tonumber(seconds)
@@ -129,8 +129,8 @@ function Fetch.parse_header_dump(text)
             current = { code = tonumber(code), headers = {} }
             if current.code >= 200 then responses[#responses + 1] = current end
         elseif current then
-            local name, value = line:match("^([^:%s]+):%s*(.-)%s*$")
-            if name then current.headers[name:lower()] = value end
+            local name, value = line:match("^([^:%s]+):(.*)$")
+            if name then current.headers[name:lower()] = Url.trim(value) end
         end
     end
     return responses

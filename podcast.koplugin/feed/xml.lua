@@ -59,11 +59,15 @@ function Xml.decode_entities(text)
     if not text or not text:find("&", 1, true) then return text end
     return (text:gsub("&(#?[%w]+);", function(reference)
         if reference:sub(1, 1) == "#" then
+            -- Only plain digits: tonumber would also take "&#1e5;", "&#0x41;"
+            -- and "&#inf;", none of which is a character reference.
             local code
-            if reference:sub(2, 2):lower() == "x" then
-                code = tonumber(reference:sub(3), 16)
+            local hex = reference:match("^#[xX](%x+)$")
+            if hex then
+                code = tonumber(hex, 16)
             else
-                code = tonumber(reference:sub(2))
+                local decimal = reference:match("^#(%d+)$")
+                code = decimal and tonumber(decimal)
             end
             if code and code > 0 and code < 0x110000 then return utf8_encode(code) end
             return nil
@@ -76,8 +80,24 @@ local function parse_attributes(source)
     local attrs = {}
     -- Handles both quote styles; unquoted attribute values are not valid XML
     -- and are not supported.
-    for name, _quote, value in source:gmatch("([%w:_%-%.]+)%s*=%s*([\"'])(.-)%2") do
-        attrs[name:lower()] = Xml.decode_entities(value)
+    --
+    -- Equivalent to gmatching `([%w:_%-%.]+)%s*=%s*(["'])(.-)%2`, but finds the
+    -- name and what follows it in separate steps: that single pattern rescans a
+    -- long "="-less word from each of its characters, which is quadratic.
+    local position = 1
+    while true do
+        local name_start, name_end = source:find("[%w:_%-%.]+", position)
+        if not name_start then break end
+        position = name_end + 1
+        local _, open_end, quote = source:find("^%s*=%s*([\"'])", position)
+        if quote then
+            local close = source:find(quote, open_end + 1, true)
+            if close then
+                attrs[source:sub(name_start, name_end):lower()] =
+                    Xml.decode_entities(source:sub(open_end + 1, close - 1))
+                position = close + 1
+            end
+        end
     end
     return attrs
 end

@@ -25,6 +25,7 @@ local specs = {
     "library_spec",
     "fetch_spec",
     "feedcache_spec",
+    "mpv_control_spec",
 }
 
 for _, spec in ipairs(specs) do
