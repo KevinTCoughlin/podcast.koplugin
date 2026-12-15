@@ -65,8 +65,22 @@
   says. Sweeps run after a download, after Refresh all, when the podcast list
   opens and from "Clean up now", and need no network. Episode state now
   records when an episode was marked played, and a download's title.
+- Transcripts (`<podcast:transcript>`, `feed/transcript.lua`). The parser
+  picks one per episode, preferring SRT or WebVTT, then HTML, then JSON, then
+  plain text. It is downloaded with the episode (a failure does not fail the
+  download) and kept beside the audio as WebVTT when it has timings and as
+  text when it does not, so JSON and HTML are parsed once, in the download's
+  subprocess. Now playing shows the line being spoken, in the repaint the
+  position already causes, and a Transcript button on now playing and on the
+  episode opens the whole transcript in KOReader's TextViewer, fetching it
+  first if need be. Defensive throughout: 4 MB download cap (enforced while
+  streaming, not after), 20,000 cues of at most 1,000 bytes, timestamps under
+  a hundred hours, bounded JSON nesting, valid UTF-8, and the declared type
+  overruled when the content says otherwise. Deleting a download, by hand or
+  by retention, deletes its transcript. `kopod transcript` prints one.
+- `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
-  parser, OPML and retention (`just fuzz`, or `luajit tools/fuzz.lua`); a
+  parser, OPML, transcripts and retention (`just fuzz`, or `luajit tools/fuzz.lua`); a
   short slice runs with the tests.
 
 ### Changed
@@ -98,7 +112,8 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
 - Found by the fuzz harness in `spec/fuzz.lua`: an enclosure length, episode
   or season number of a few hundred digits was infinite ("inf MB"), and an
   element name tens of thousands of characters long inside show notes took
-  seconds to parse.
+  seconds to parse, as did an `itunes:duration` with a long run of digits
+  ending in anything but a digit.
 
 ### Not yet
 - Only the mpv audio backend exists, so playback does not work on any e-reader.

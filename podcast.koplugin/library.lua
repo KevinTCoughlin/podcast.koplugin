@@ -398,13 +398,41 @@ local function shared_download(self, path, own)
     return false
 end
 
+--- Deletes an episode's download, and its transcript with it.
 function Library:forget_download(episode)
     local state = lookup(self, episode)
     if not state then return end
     if state.path and not shared_download(self, state.path, state) then
         os.remove(state.path)
     end
-    state.path, state.size, state.downloaded_at = nil, nil, nil
+    -- Only ever a file this plugin wrote beside the audio (Transcript.fetch).
+    if state.transcript and self:in_download_dir(state.transcript) then
+        os.remove(state.transcript)
+    end
+    state.path, state.size, state.downloaded_at, state.transcript = nil, nil, nil, nil
+end
+
+--- Where an episode's transcript is kept, without an extension: beside its
+-- audio, whether or not the audio is downloaded yet.
+function Library:transcript_stem(episode)
+    local state = lookup(self, episode)
+    local audio = state and state.path or self:episode_path(episode)
+    return (audio:gsub("%.[%w]+$", ""))
+end
+
+function Library:mark_transcript(episode, path)
+    self:episode(episode).transcript = path
+end
+
+--- The episode's kept transcript, or nil when there is none on disk.
+function Library:transcript_path(episode)
+    local state = lookup(self, episode)
+    local path = state and state.transcript
+    if type(path) ~= "string" then return nil end
+    local handle = io.open(path, "rb")
+    if not handle then return nil end
+    handle:close()
+    return path
 end
 
 --- Playback position, in whole seconds. This is the field that makes a podcast

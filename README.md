@@ -64,6 +64,20 @@ $ bin/kopod clean --dry-run
 would delete https://feeds.npr.org/510289/podcast.xml: How investing is getting riskier (cap)
 ```
 
+**Transcripts** (`<podcast:transcript>`) come down with the episode, picking
+SRT or WebVTT over HTML over JSON. A timed one is followed on the now-playing
+screen: the line being spoken shows under the position, in the repaint the
+position already causes, so it costs no extra e-ink refreshes. **Transcript**
+(on the episode and on now playing) opens the whole thing in KOReader's text
+viewer, a paragraph per speaker, each starting with its time — the viewer's
+Find takes you to "[12:" — and fetches it first if the episode was not
+downloaded with one.
+
+```console
+$ bin/kopod transcript 1 2 --at 754
+Guest: and that is the whole trick, really.
+```
+
 ```console
 $ bin/kopod import overcast.opml
 imported 23, already subscribed 1, skipped 0, duplicates 2
@@ -88,11 +102,13 @@ podcast.koplugin/
   ui/
     subscriptions.lua  the show list, add-by-URL, refresh-all
     episodes.lua       episode list, download and playback actions
-    nowplaying.lua     transport, seek, and position persistence
+    nowplaying.lua     transport, seek, position persistence, transcript line
+    transcript.lua     the transcript in KOReader's TextViewer
   feed/
     xml.lua          pull parser: events, not a tree
     parser.lua       RSS 2.0 + Atom -> channel + episodes with audio
     opml.lua         OPML import and export, on the same pull parser
+    transcript.lua   podcast:transcript: SRT, WebVTT, HTML, JSON -> timed cues
     datetime.lua     RFC 822 / RFC 3339 dates, iTunes durations
   net/fetch.lua      feed GET, and resumable episode download
   library.lua        subscriptions + per-episode state, as a Lua literal
@@ -136,18 +152,18 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 211 unit tests, dependency-free runner
+just test              # 246 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 25 widget checks
+just emulator-smoke    # load into real KOReader, assert 27 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
 just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 ```
 
-`just fuzz [iterations] [seed] [target]` mutates real-shaped feeds and OPML
-files and checks properties (never raises, only http(s) feed URLs, export then
+`just fuzz [iterations] [seed] [target]` mutates real-shaped feeds, OPML files
+and transcripts, and checks properties (never raises, only http(s) feed URLs, export then
 import gives the same list back, retention never deletes the playing episode
 or anything outside the download folder, no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.

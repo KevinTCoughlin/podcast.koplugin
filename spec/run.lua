@@ -23,6 +23,7 @@ local specs = {
     "url_spec",
     "parser_spec",
     "opml_spec",
+    "transcript_spec",
     "library_spec",
     "retention_spec",
     "fetch_spec",
