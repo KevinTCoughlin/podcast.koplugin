@@ -44,14 +44,35 @@ end
 
 -- Hosts --------------------------------------------------------------------------
 
+-- A dotted quad as written canonically: four decimal parts, no leading zeros.
 local function ipv4(host)
     local a, b, c, d = host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
     if not a then return nil end
     local parts = { tonumber(a), tonumber(b), tonumber(c), tonumber(d) }
-    for _, part in ipairs(parts) do
-        if part > 255 then return nil end
+    for index, part in ipairs({ a, b, c, d }) do
+        if parts[index] > 255 or (#part > 1 and part:sub(1, 1) == "0") then return nil end
     end
     return parts
+end
+
+-- Whether every dot-separated label of `host` is a number, decimal or 0x hex:
+-- what curl and the system resolver (inet_aton) read as an IPv4 address in
+-- one of its other forms, where "010" is octal 8 and "0x08080808" is
+-- 8.8.8.8. Such a host is only judged as a canonical dotted quad. A name
+-- with any other label ("1password.lan", "0xcafe.local") is a name.
+local function numeric_host(host)
+    -- A trailing dot ends a name without changing it: "10.0.0.1." is numeric.
+    host = host:gsub("%.$", "")
+    for label in (host .. "."):gmatch("([^.]*)%.") do
+        if not (label:match("^%d+$") or label:match("^0[xX]%x*$")) then return false end
+    end
+    return true
+end
+
+local function lan_ipv4(parts)
+    local a, b = parts[1], parts[2]
+    return a == 10 or a == 127 or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168)
+        or (a == 169 and b == 254) or (a == 100 and b >= 64 and b <= 127)
 end
 
 local LAN_SUFFIXES = { ".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".ts.net" }
@@ -64,16 +85,18 @@ function Account.is_lan_host(host)
     if type(host) ~= "string" or host == "" then return false end
     host = host:lower()
     local v4 = ipv4(host)
-    if v4 then
-        local a, b = v4[1], v4[2]
-        return a == 10 or a == 127 or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168)
-            or (a == 169 and b == 254) or (a == 100 and b >= 64 and b <= 127)
-    end
+    if v4 then return lan_ipv4(v4) end
     local v6 = host:match("^%[([%x:%.]+)%]$")
     if v6 then
+        -- An IPv4-mapped address is that IPv4 address.
+        local mapped = v6:match("^::ffff:(%d+%.%d+%.%d+%.%d+)$")
+        if mapped then
+            v4 = ipv4(mapped)
+            return v4 ~= nil and lan_ipv4(v4)
+        end
         return v6 == "::1" or v6:match("^fe[89ab]%x:") ~= nil or v6:match("^f[cd]%x%x:") ~= nil
     end
-    if host:match("^%d+[%.%d]*$") then return false end
+    if numeric_host(host) then return false end
     if host == "localhost" or not host:find(".", 1, true) then return true end
     for _, suffix in ipairs(LAN_SUFFIXES) do
         if host:sub(-#suffix) == suffix then return true end

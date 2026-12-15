@@ -419,6 +419,46 @@ describe("Sync: sending the queue", function()
         assert_.len(0, env.server.requests)
     end)
 
+    it("does not undo a sign-out with tokens a flush refreshed meanwhile", function()
+        local env = setup()
+        env.library:set_position(episode("ep-1"), 100)
+        local real_run = env.sync.run
+        env.sync.run = function(task, on_done)
+            return real_run(function()
+                local result = task()
+                -- The child refreshed its tokens on the way...
+                result.account = { server = SERVER, access_token = "refreshed-access-5678",
+                    refresh_token = "refreshed-refresh-5678", username = "kevin" }
+                -- ...while the user signed out here.
+                env.source.account:sign_out()
+                env.source.account:save()
+                return result
+            end, on_done)
+        end
+        env.sync:flush("pause")
+        env.sync.run = real_run
+        assert_.falsy(env.source:signed_in(), "the sign-out was undone")
+        assert_.nil_(env.source.account.data.refresh_token)
+        assert_.falsy(Account.new{ path = env.source.account.path }:signed_in(), "the tokens were saved again")
+    end)
+
+    it("takes the tokens a flush refreshed when the account is unchanged", function()
+        local env = setup()
+        env.library:set_position(episode("ep-1"), 100)
+        local real_run = env.sync.run
+        env.sync.run = function(task, on_done)
+            return real_run(function()
+                local result = task()
+                result.account = { server = SERVER, access_token = "refreshed-access-5678",
+                    refresh_token = "refreshed-refresh-5678", username = "kevin" }
+                return result
+            end, on_done)
+        end
+        env.sync:flush("pause")
+        env.sync.run = real_run
+        assert_.equal("refreshed-access-5678", env.source.account.data.access_token)
+    end)
+
     it("never sends the token in a body or a URL", function()
         local env = setup()
         env.library:set_position(episode("ep-1"), 100)

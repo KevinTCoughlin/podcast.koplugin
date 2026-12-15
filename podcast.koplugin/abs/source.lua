@@ -70,8 +70,21 @@ end
 
 --- Takes the account a subprocess ended with: the tokens it signed in with
 -- or refreshed to, checked as a load checks them, and saves it.
-function Source:adopt(data)
+--
+-- `since` is the account the subprocess started from (`Account:copy().data`),
+-- for one that ran in the background. When the account here has changed
+-- since -- signed out, signed in again, another server -- what the
+-- subprocess ended with is stale and is dropped: a sign-out is never undone
+-- by a refresh that finished after it.
+function Source:adopt(data, since)
     if type(data) ~= "table" then return false end
+    if type(since) == "table" then
+        local now = self.account.data
+        if now.server ~= since.server or now.access_token ~= since.access_token
+            or now.refresh_token ~= since.refresh_token then
+            return false
+        end
+    end
     self.account:replace(data)
     self.account:save()
     return true
