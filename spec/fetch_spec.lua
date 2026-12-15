@@ -226,7 +226,7 @@ describe("Fetch fuzz findings", function()
 end)
 
 describe("Fetch (luasocket) download size cap", function()
-    local function with_fake_download(chunks, body)
+    local function with_fake_download(chunks, body, code)
         local fakes = {
             ["socketutil"] = { set_timeout = function() end, reset_timeout = function() end },
             ["ltn12"] = { sink = { file = function(handle)
@@ -242,7 +242,7 @@ describe("Fetch (luasocket) download size cap", function()
                     if not ok then return nil, err end
                 end
                 params.sink(nil)
-                return 1, 200, {}
+                return 1, code or 200, {}
             end },
         }
         local saved = {}
@@ -265,6 +265,28 @@ describe("Fetch (luasocket) download size cap", function()
             assert_.equal("file too large", err)
             assert_.nil_(io.open(path, "rb"))
         end)
+    end)
+
+    it("does not keep an error page, before or after a partial download", function()
+        with_fake_download({ "<html>Not Found</html>" }, function(fetch)
+            os.remove(path)
+            local size, err = fetch:download("http://x.org/a.mp3", path)
+            assert_.equal("HTTP 404", err)
+            assert_.equal(0, size)
+            assert_.nil_(io.open(path, "rb"))
+            local handle = assert(io.open(path, "wb"))
+            handle:write("partial audio")
+            handle:close()
+            size, err = fetch:download("http://x.org/a.mp3", path)
+            assert_.equal("HTTP 404", err)
+            -- Cut back to what was there, or (without ffi) started over.
+            local left = io.open(path, "rb")
+            local text = left and left:read("*a") or ""
+            if left then left:close() end
+            assert_.truthy(text == "partial audio" or text == "", "left " .. text)
+            assert_.equal(#text, size)
+            os.remove(path)
+        end, 404)
     end)
 
     it("keeps one within it", function()

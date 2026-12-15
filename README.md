@@ -93,6 +93,21 @@ refreshed 24, failed 0, new 3
   new: Planet Money: The Domino’s Pizza Tracker Theory of Everything
 ```
 
+**Download on next connect** queues an episode instead of asking for the
+Wi-Fi, since an e-reader is usually offline when you pick one. When the
+network next comes up the queue downloads its episodes one at a time, in the
+background, with their transcripts; **Download queue** shows each one growing,
+and reorders or cancels them. A failed download is tried again on the next
+connection, up to five times. Auto-delete never touches a queued episode.
+
+```console
+$ bin/kopod queue add 1 2
+queued: How investing is getting riskier (Two Indicators)
+$ bin/kopod queue run
+downloaded: How investing is getting riskier (Two Indicators) (19.8 MB), with transcript
+1 downloaded, 0 failed
+```
+
 ```console
 $ bin/kopod import overcast.opml
 imported 23, already subscribed 1, skipped 0, duplicates 2
@@ -119,6 +134,7 @@ podcast.koplugin/
     episodes.lua       episode list, download and playback actions
     nowplaying.lua     transport, seek, position persistence, transcript line
     transcript.lua     the transcript in KOReader's TextViewer
+    queue.lua          the download queue, with live progress
   feed/
     xml.lua          pull parser: events, not a tree
     parser.lua       RSS 2.0 + Atom -> channel + episodes with audio
@@ -129,6 +145,7 @@ podcast.koplugin/
   library.lua        subscriptions + per-episode state, as a Lua literal
   retention.lua      auto-delete: keep the latest N, delete played after D days
   autorefresh.lua    refresh on NetworkConnected; what is new since last time
+  queue.lua          download queue: saved, reordered, run one at a time
   background.lua     subprocess work that neither blocks nor traps the UI
   koaudio/           ← vendored from shoutkit.koplugin (git subtree)
 ```
@@ -169,10 +186,10 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 277 unit tests, dependency-free runner
+just test              # 290 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 31 widget checks
+just emulator-smoke    # load into real KOReader, assert 35 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
@@ -183,7 +200,8 @@ just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 and transcripts, and checks properties (never raises, only http(s) feed URLs, export then
 import gives the same list back, retention never deletes the playing episode
 or anything outside the download folder, auto-refresh keeps to its per-show
-cap and never lists an episode twice, no case slower than half a second). Every case
+cap and never lists an episode twice, a saved queue reads back well formed
+and unchanged, no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.
 
 `just emulator-smoke` is the one that matters. Unit tests cannot catch a wrong

@@ -35,6 +35,7 @@ function Subscriptions.new(opts)
         get_player = opts.get_player,
         on_play = opts.on_play,
         sweep = opts.sweep,
+        start_queue = opts.start_queue,
         user_agent = opts.user_agent,
         fetch = Fetch.new(nil, { user_agent = opts.user_agent }),
     }, Subscriptions)
@@ -117,6 +118,7 @@ function Subscriptions:_open(subscription)
         get_player = self.get_player,
         on_play = self.on_play,
         sweep = self.sweep,
+        start_queue = self.start_queue,
         user_agent = self.user_agent,
     }:show()
 end

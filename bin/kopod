@@ -20,6 +20,7 @@ and debugged on a desktop.
     bin/kopod autorefresh --on --every 6 --per-show 3
     bin/kopod autorefresh run [--force]
     bin/kopod new
+    bin/kopod queue [add 1 2 | remove N | move N M | retry N | run]
 
 State lives in $KOPOD_HOME (default ~/.kopod), not in KOReader's settings.
 Not shipped to devices.
@@ -40,6 +41,7 @@ local Fetch = require("net.fetch")
 local Library = require("library")
 local Opml = require("feed.opml")
 local Parser = require("feed.parser")
+local Queue = require("queue")
 local Retention = require("retention")
 local Transcript = require("feed.transcript")
 local koaudio = require("koaudio")
@@ -275,6 +277,7 @@ elseif command == "download" then
         os.exit(1)
     end
     library:mark_downloaded(episode, path, size)
+    Queue.remove_episode(library, episode)
     if episode.transcript then
         local transcript_path, transcript_err =
             Transcript.fetch(fetch, episode.transcript, library:transcript_stem(episode))
@@ -461,6 +464,70 @@ elseif command == "new" then
             episode.published and ("  ·  " .. os.date("!%Y-%m-%d", episode.published)) or ""))
     end
 
+elseif command == "queue" then
+    local action = positional[2]
+    if action == "add" then
+        local subscription = subscription_at(positional[3])
+        local wanted = tonumber(positional[4]) or 1
+        local feed = load_feed(subscription.url, wanted)
+        local episode = feed.episodes[wanted] or die("no episode " .. wanted)
+        local ok, why = Queue.add(library, episode)
+        if not ok then die("not queued: " .. tostring(why)) end
+        library:save()
+        print("queued: " .. episode.title)
+    elseif action == "remove" then
+        local entry = Queue.remove(library, tonumber(positional[3]) or 0) or die("no entry " .. tostring(positional[3]))
+        library:save()
+        print("removed: " .. entry.title)
+    elseif action == "move" then
+        local to = Queue.move(library, tonumber(positional[3]) or 0, tonumber(positional[4]) or 1)
+            or die("no entry " .. tostring(positional[3]))
+        library:save()
+        print("moved to " .. to)
+    elseif action == "retry" then
+        if not Queue.retry(library, tonumber(positional[3]) or 0) then die("no entry " .. tostring(positional[3])) end
+        library:save()
+        print("will retry")
+    elseif action == "run" then
+        -- The same run the plugin starts when the Wi-Fi comes up, inline.
+        local started, why = Queue.start(library, {
+            run = Background.run_inline,
+            fetch = fetch,
+            sweep = function()
+                local swept = Retention.sweep(library)
+                if swept.changed then library:save() end
+                for _, deletion in ipairs(swept.deleted) do
+                    print(string.format("auto-deleted: %s (%s)", deletion.state.title or deletion.guid,
+                        deletion.reason))
+                end
+            end,
+            on_item = function(entry, result)
+                if result.error then
+                    print(string.format("failed: %s: %s", entry.title, result.error))
+                else
+                    print(string.format("downloaded: %s (%.1f MB)%s", entry.title,
+                        (tonumber(result.size) or 0) / 1048576,
+                        result.transcript_path and ", with transcript" or ""))
+                end
+            end,
+            on_finished = function(summary)
+                print(string.format("%d downloaded, %d failed", #summary.downloaded, #summary.failed))
+            end,
+        })
+        if not started then print(why == "empty" and "nothing to download" or tostring(why)) end
+    end
+    local entries = Queue.entries(library)
+    if action == nil or action == "list" then
+        if #entries == 0 then print("the download queue is empty") end
+        for index, entry in ipairs(entries) do
+            local state = entry.failed and ("failed: " .. (entry.last_error or "?"))
+                or (entry.attempts > 0 and string.format("attempt %d failed: %s", entry.attempts,
+                    entry.last_error or "?"))
+                or "waiting"
+            print(string.format("%3d. %s\n     %s", index, entry.title, state))
+        end
+    end
+
 elseif command == "parse" then
     -- Offline: parse a file that is already on disk. Useful for a feed that
     -- misbehaves, without re-fetching it every time.
@@ -477,7 +544,7 @@ elseif command == "parse" then
 
 else
     print("usage: kopod <add|remove|list|refresh|episodes|download|play|resume|import|export|"
-        .. "retention|clean|transcript|autorefresh|new|parse> [args]")
+        .. "retention|clean|transcript|autorefresh|new|queue|parse> [args]")
     print("flags: --limit N --seconds N --volume 0-100 --transport curl|koreader")
     print("       retention: --on --off --keep N --played-days N|never; clean: --dry-run;")
     print("       transcript: --at SECONDS")

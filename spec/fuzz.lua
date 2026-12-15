@@ -15,6 +15,11 @@ app or a hand-edited file wrote.
              outside the folder is removed, the playing episode survives, a
              partly played one goes only as the oldest past the cap, and a
              second sweep deletes nothing more
+  queue      corrupt saved queues, as Lua values and as mutated library text,
+             through loading and random operations (add, move, cancel, fail,
+             retry): entries stay well formed, unique, within the caps, with
+             "failed" exactly when the count reached the cap, and the queue
+             reads back from the library file unchanged
   autorefresh mutated feeds and corrupt saved state (seen markers, new-episode
              lists) through a refresh: lists stay within the per-show cap,
              hold only well-formed episodes of subscribed shows, never repeat
@@ -35,6 +40,7 @@ exact command that replays it. A short fixed slice runs in `just test`
 
 local AutoRefresh = require("autorefresh")
 local Library = require("library")
+local Queue = require("queue")
 local Opml = require("feed.opml")
 local Parser = require("feed.parser")
 local Retention = require("retention")
@@ -390,6 +396,21 @@ function targets.retention(r)
             end
         end
     end
+    -- Some downloads are queued again; retention must leave them alone.
+    local queued = {}
+    if r.chance(0.3) then
+        library.data.queue = {}
+        for url, states in pairs(library.data.episodes_by_feed) do
+            for guid in pairs(states) do
+                if r.chance(0.2) then
+                    queued[url .. "\0" .. guid] = true
+                    library.data.queue[#library.data.queue + 1] = {
+                        feed_url = url, guid = guid, url = "https://x.example/" .. guid .. ".mp3",
+                    }
+                end
+            end
+        end
+    end
     local settings = {
         enabled = r.chance(0.9),
         keep_latest = r.chance(0.1) and r.pick(ODD_VALUES) or r.int(0, 6),
@@ -438,6 +459,7 @@ function targets.retention(r)
                 check(not (playing and playing.feed_url == url and playing.guid == guid),
                     "deleted the playing episode")
                 check(not (playing_path and was == playing_path), "deleted the file the player has open")
+                check(not queued[url .. "\0" .. guid], "deleted a queued episode")
                 check(library:in_download_dir(was), "forgot a download outside the folder")
                 local played_at = tonumber(state.played_at)
                 if played_at and (played_at ~= played_at or played_at == math.huge
@@ -462,6 +484,7 @@ function targets.retention(r)
                     local state = survivor.state
                     local protected = (playing and playing.feed_url == url and playing.guid == survivor.guid)
                         or (playing_path and state.path == playing_path)
+                        or queued[url .. "\0" .. survivor.guid]
                         or (state.played ~= true and (tonumber(state.position) or 0) > 0)
                     if not protected then
                         -- An unprotected survivor must be among the newest `keep`.
@@ -637,9 +660,144 @@ function targets.autorefresh(r)
     check_lists(library)
 end
 
+local QUEUE_FEEDS = { "https://a.example/feed", "http://b.example/rss" }
+
+--- A random saved value where a queue entry belongs.
+local function odd_entry(r)
+    if r.chance(0.08) then return r.pick(ODD_VALUES) end
+    local function maybe(value) return r.chance(0.08) and r.pick(ODD_VALUES) or value end
+    return {
+        feed_url = maybe(r.pick(QUEUE_FEEDS)),
+        guid = maybe("g" .. r.int(1, 15)),
+        url = maybe(r.chance(0.9) and ("https://x.example/" .. r.int(1, 15) .. ".mp3")
+            or r.pick({ "javascript:x", "", "file:///etc/passwd", "https://", "http://a b/c" })),
+        title = maybe(r.pick({ "Title", "\255\0x", ("t"):rep(700), "" })),
+        attempts = maybe(r.int(-3, 9)),
+        added_at = maybe(r.int(0, 1800000000)),
+        last_error = maybe(r.pick({ "HTTP 404", "x\ny", ("e"):rep(500), "\192" })),
+        failed = maybe(r.chance(0.5)),
+        size = maybe(r.int(0, 1e9)),
+        transcript = r.chance(0.2) and { url = maybe("https://x.example/t.vtt"),
+            kind = r.pick({ "vtt", "pdf", 3 }) } or nil,
+    }
+end
+
+local function check_queue(entries)
+    check(#entries <= Queue.MAX_ENTRIES, "queue over its cap")
+    local keys = {}
+    for _, entry in ipairs(entries) do
+        local key = entry.feed_url .. "\0" .. entry.guid
+        check(not keys[key], "queued twice: " .. entry.guid)
+        keys[key] = true
+        check(entry.url:match("^https?://[^/%s]") and not entry.url:find("[%c ]"), "bad URL " .. entry.url)
+        check(type(entry.title) == "string" and #entry.title <= 300 and not entry.title:find("%c"), "bad title")
+        check(Xml.valid_utf8(entry.title) == entry.title, "invalid UTF-8 in a title")
+        check(entry.attempts % 1 == 0 and entry.attempts >= 0 and entry.attempts <= Queue.MAX_ATTEMPTS,
+            "attempts out of range: " .. tostring(entry.attempts))
+        check((entry.failed == true) == (entry.attempts >= Queue.MAX_ATTEMPTS), "failed does not match the count")
+        check(finite(entry.added_at), "added_at not finite")
+        if entry.last_error then
+            check(#entry.last_error <= Queue.MAX_ERROR_BYTES and not entry.last_error:find("%c"), "bad error text")
+            check(Xml.valid_utf8(entry.last_error) == entry.last_error, "invalid UTF-8 in an error")
+        end
+        if entry.transcript then check(entry.transcript.kind ~= "pdf", "kept a transcript it cannot read") end
+    end
+end
+
+--- Loads a library file's text as the plugin does, but with nothing to call
+-- and a bounded number of instructions: mutated text is still code.
+local function load_text(text)
+    local chunk = loadstring(text)
+    if not chunk then return nil end
+    setfenv(chunk, {})
+    debug.sethook(function() error("runaway library file", 0) end, "", 1e6)
+    local ok, data = pcall(chunk)
+    debug.sethook()
+    if not ok or type(data) ~= "table" then return nil end
+    return data
+end
+
+function targets.queue(r)
+    local library = setmetatable({
+        download_dir = "/fuzz/podcasts",
+        data = { subscriptions = {}, episode_state = {}, episodes_by_feed = {} },
+    }, Library)
+    local raw = {}
+    for index = 1, r.int(0, 30) do raw[index] = odd_entry(r) end
+    if r.chance(0.05) then raw = r.pick(ODD_VALUES) end
+    if r.chance(0.3) then
+        -- Through the file: serialized, mutated as text, loaded back.
+        local text = "return " .. Library.serialize({ queue = raw })
+        local data = load_text(mutate(r, text, true))
+        raw = data and data.queue
+    end
+    library.data.queue = raw
+    check_queue(Queue.entries(library))
+
+    for _ = 1, r.int(0, 25) do
+        local entries = Queue.entries(library)
+        local count = #entries
+        local choice = r.int(1, 7)
+        if choice == 1 then
+            local entry = odd_entry(r)
+            local before = count
+            local added = Queue.add(library, entry, 1800000000)
+            check(not added or #Queue.entries(library) == before + 1, "add did not add one")
+        elseif choice == 2 and count > 0 then
+            local from, to = r.int(1, count), r.int(-2, count + 3)
+            local moving = entries[from].guid .. entries[from].feed_url
+            local landed = Queue.move(library, from, to)
+            local after = Queue.entries(library)
+            check(#after == count, "move changed the length")
+            check(after[landed].guid .. after[landed].feed_url == moving, "move lost the entry")
+        elseif choice == 3 and count > 0 then
+            Queue.cancel(library, r.int(1, count))
+            check(#Queue.entries(library) == count - 1, "cancel did not remove one")
+        elseif choice == 4 and count > 0 then
+            local entry = entries[r.int(1, count)]
+            local before = entry.attempts
+            local progressed = r.chance(0.3)
+            local after = Queue.record_failure(library, entry, r.pick({ "HTTP 500", ("x"):rep(400), "\0" }), progressed)
+            check(after.attempts == (progressed and before or math.min(Queue.MAX_ATTEMPTS, before + 1)),
+                "a failure was miscounted")
+        elseif choice == 5 and count > 0 then
+            local index = r.int(1, count)
+            Queue.retry(library, index)
+            check(Queue.entries(library)[index].attempts == 0, "retry kept the count")
+        elseif choice == 6 then
+            local skip = {}
+            for _, entry in ipairs(entries) do
+                if r.chance(0.5) then skip[entry.feed_url .. "\0" .. entry.guid] = true end
+            end
+            local nxt = Queue.next(library, skip)
+            check(not nxt or (not nxt.failed and not skip[nxt.feed_url .. "\0" .. nxt.guid]),
+                "next gave a failed or skipped entry")
+        else
+            local protected = Queue.protected(library)
+            for _, entry in ipairs(entries) do
+                check(protected[entry.feed_url .. "\0" .. entry.guid], "a queued entry is not protected")
+            end
+        end
+        check_queue(Queue.entries(library))
+    end
+
+    -- Saved and read back, the queue is the same.
+    local entries = Queue.entries(library)
+    local data = load_text("return " .. Library.serialize(library.data))
+    check(data ~= nil, "the library file does not load")
+    local again = Queue.normalize(data.queue)
+    check(#again == #entries, "a reload changed the queue")
+    for index, entry in ipairs(entries) do
+        local other = again[index]
+        for _, field in ipairs({ "guid", "feed_url", "url", "title", "attempts", "last_error", "failed" }) do
+            check(other[field] == entry[field], "a reload changed " .. field)
+        end
+    end
+end
+
 Fuzz.targets = targets
 
-local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "retention", "autorefresh" }
+local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "retention", "autorefresh", "queue" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)
