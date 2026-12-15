@@ -116,7 +116,11 @@ function DateTime.parse_duration(text)
         -- Digits with an optional fraction, and nothing else: tonumber would
         -- also take "nan", "inf", "1e999" and "0x1F", and a NaN or infinite
         -- duration formats as "-9223372036854775808:...".
-        if not (part:match("^%d+%.?%d*$") or part:match("^%.%d+$")) then return nil end
+        -- Checked without backtracking: "^%d+%.?%d*$" retried every split of
+        -- a long digit run that ends in junk, which took seconds (fuzzing).
+        if part:find("[^%d.]") or not part:find("%d") then return nil end
+        local dot = part:find(".", 1, true)
+        if dot and part:find(".", dot + 1, true) then return nil end
         parts[#parts + 1] = math.floor(tonumber(part))
     end
 

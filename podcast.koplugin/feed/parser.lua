@@ -18,6 +18,7 @@ thousand episodes is processed one event at a time and never held as a tree.
 ]]
 
 local DateTime = require("feed.datetime")
+local Transcript = require("feed.transcript")
 local Url = require("feed.url")
 local Xml = require("feed.xml")
 
@@ -133,6 +134,7 @@ local STRUCTURAL = {
     ["entry"] = true,
     ["enclosure"] = true,
     ["media:content"] = true,
+    ["podcast:transcript"] = true,
 }
 
 --- Collapses show-notes HTML to something displayable in a list.
@@ -190,6 +192,8 @@ local function finish_episode(raw, opts)
         page_url = raw.page_url,
         author = trim(raw.author),
         image = raw.image,
+        -- The best of the item's <podcast:transcript> links (feed/transcript.lua).
+        transcript = Transcript.choose(raw.transcripts),
     }
 end
 
@@ -299,6 +303,20 @@ function Parser.parse(document, opts)
                     end
                 end
                 current_tag, text_chunks = name, {}
+
+            elseif name == "podcast:transcript" then
+                -- <podcast:transcript url type language rel/>, any number per
+                -- item; finish_episode picks one.
+                local attrs = event.attrs
+                if item and attrs.url then
+                    item.transcripts = item.transcripts or {}
+                    if #item.transcripts < 16 then
+                        item.transcripts[#item.transcripts + 1] = {
+                            url = absolute(attrs.url), type = attrs.type,
+                            language = attrs.language, rel = attrs.rel,
+                        }
+                    end
+                end
 
             elseif name == "itunes:image" then
                 local href = absolute(event.attrs.href)

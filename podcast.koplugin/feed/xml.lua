@@ -52,6 +52,45 @@ local function utf8_encode(code)
         0x80 + code % 0x40)
 end
 
+Xml.utf8_encode = utf8_encode
+
+--- Replaces anything that is not well-formed UTF-8 with "?", so a title from a
+-- mis-encoded file cannot hand the renderer a broken byte sequence.
+function Xml.valid_utf8(text)
+    if not text:find("[\128-\255]") then return text end
+    local out, position, length = {}, 1, #text
+    while position <= length do
+        local byte = text:byte(position)
+        local width
+        if byte < 0x80 then width = 1
+        elseif byte >= 0xC2 and byte <= 0xDF then width = 2
+        elseif byte >= 0xE0 and byte <= 0xEF then width = 3
+        elseif byte >= 0xF0 and byte <= 0xF4 then width = 4
+        end
+        local ok = width ~= nil and position + width - 1 <= length
+        if ok and width > 1 then
+            for offset = 1, width - 1 do
+                local continuation = text:byte(position + offset)
+                if continuation < 0x80 or continuation > 0xBF then ok = false break end
+            end
+            local second = text:byte(position + 1)
+            -- Overlong three- and four-byte forms, surrogates, and past U+10FFFF.
+            if ok and ((byte == 0xE0 and second < 0xA0) or (byte == 0xED and second > 0x9F)
+                or (byte == 0xF0 and second < 0x90) or (byte == 0xF4 and second > 0x8F)) then
+                ok = false
+            end
+        end
+        if ok then
+            out[#out + 1] = text:sub(position, position + width - 1)
+            position = position + width
+        else
+            out[#out + 1] = "?"
+            position = position + 1
+        end
+    end
+    return table.concat(out)
+end
+
 --- Expands character and named entity references.
 -- An unrecognised reference is left as written rather than dropped: a bare `&`
 -- in a title is common, and turning "AT&T" into "ATT" is worse than leaving it.

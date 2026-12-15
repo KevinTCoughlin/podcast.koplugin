@@ -224,3 +224,56 @@ describe("Fetch fuzz findings", function()
         end)
     end)
 end)
+
+describe("Fetch (luasocket) download size cap", function()
+    local function with_fake_download(chunks, body)
+        local fakes = {
+            ["socketutil"] = { set_timeout = function() end, reset_timeout = function() end },
+            ["ltn12"] = { sink = { file = function(handle)
+                return function(chunk)
+                    if not chunk then handle:close() return 1 end
+                    handle:write(chunk)
+                    return 1
+                end
+            end } },
+            ["socket.http"] = { request = function(params)
+                for _, chunk in ipairs(chunks) do
+                    local ok, err = params.sink(chunk)
+                    if not ok then return nil, err end
+                end
+                params.sink(nil)
+                return 1, 200, {}
+            end },
+        }
+        local saved = {}
+        for name, fake in pairs(fakes) do
+            saved[name] = package.loaded[name]
+            package.loaded[name] = fake
+        end
+        local ok, err = pcall(body, Fetch.new("koreader", { user_agent = "spec" }))
+        for name in pairs(fakes) do package.loaded[name] = saved[name] end
+        if not ok then error(err, 0) end
+    end
+
+    local path = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-fetch-cap-" .. tostring(os.time())
+
+    it("stops and deletes a download that outgrows max_bytes", function()
+        with_fake_download({ "12345", "67890", "abcde" }, function(fetch)
+            os.remove(path)
+            local size, err = fetch:download("http://x.org/t.srt", path, { max_bytes = 8 })
+            assert_.equal(0, size)
+            assert_.equal("file too large", err)
+            assert_.nil_(io.open(path, "rb"))
+        end)
+    end)
+
+    it("keeps one within it", function()
+        with_fake_download({ "12345", "678" }, function(fetch)
+            os.remove(path)
+            local size, err = fetch:download("http://x.org/t.srt", path, { max_bytes = 8 })
+            assert_.nil_(err)
+            assert_.equal(8, size)
+            os.remove(path)
+        end)
+    end)
+end)

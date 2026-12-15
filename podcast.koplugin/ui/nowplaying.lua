@@ -17,6 +17,8 @@ local UIManager = require("ui/uimanager")
 local _ = require("gettext")
 
 local DateTime = require("feed.datetime")
+local Transcript = require("feed.transcript")
+local TranscriptView = require("ui/transcript")
 
 local NowPlaying = {}
 NowPlaying.__index = NowPlaying
@@ -25,6 +27,8 @@ local POLL_INTERVAL = 1
 --- How often the position is persisted while playing. Also written on close.
 local SAVE_INTERVAL = 15
 local SEEK_STEP = 30
+--- How much of the line being spoken the screen shows.
+local CUE_BYTES = 280
 
 function NowPlaying.new(opts)
     return setmetatable({
@@ -60,8 +64,53 @@ function NowPlaying:_status_text()
             lines[#lines + 1] = position
         end
         if state == "paused" then lines[#lines + 1] = _("Paused") end
+        local cue = self:_cue_text(elapsed)
+        if cue then lines[#lines + 1] = "\n" .. cue end
     end
     return table.concat(lines, "\n")
+end
+
+--- Loads the episode's kept transcript once. Only a timed one is followed on
+-- this screen; any transcript gets the Transcript button.
+function NowPlaying:_load_transcript()
+    if self.transcript_loaded then return end
+    self.transcript_loaded = true
+    self.transcript_path = self.library:transcript_path(self.episode)
+    if not self.transcript_path then return end
+    local parsed = Transcript.load(self.transcript_path)
+    self.cues = parsed and parsed.cues
+end
+
+--- The line being spoken at `elapsed`, shortened to fit. The screen already
+-- repaints as the position ticks, so following the transcript costs no extra
+-- e-ink refreshes: the line changes in the same repaint.
+function NowPlaying:_cue_text(elapsed)
+    if not self.cues then return nil end
+    local index = Transcript.cue_at(self.cues, elapsed)
+    if not index then return nil end
+    local text = self.cues[index].text
+    if #text > CUE_BYTES then
+        local cut = CUE_BYTES
+        while cut > 1 and (text:byte(cut + 1) or 0) >= 0x80 and text:byte(cut + 1) < 0xC0 do
+            cut = cut - 1
+        end
+        text = text:sub(1, cut) .. "…"
+    end
+    return text
+end
+
+--- Swaps this screen for the transcript viewer, and comes back when it closes.
+function NowPlaying:_show_transcript()
+    self:_save_position()
+    self:close()
+    local viewer = TranscriptView.open(self.transcript_path, {
+        title = self.episode.title,
+        close_callback = function()
+            if self.player.state ~= "stopped" then self:show() end
+        end,
+    })
+    -- Could not be read: stay on this screen rather than leave none open.
+    if not viewer then self:show() end
 end
 
 function NowPlaying:_seek(seconds)
@@ -79,6 +128,19 @@ function NowPlaying:_seek(seconds)
 end
 
 function NowPlaying:_buttons()
+    local buttons = self:_transport_buttons()
+    if self.transcript_path then
+        table.insert(buttons, #buttons, {
+            {
+                text = _("Transcript"),
+                callback = function() self:_show_transcript() end,
+            },
+        })
+    end
+    return buttons
+end
+
+function NowPlaying:_transport_buttons()
     local player = self.player
     return {
         {
@@ -159,6 +221,7 @@ function NowPlaying:_save_position()
 end
 
 function NowPlaying:show()
+    self:_load_transcript()
     self.dialog = ButtonDialog:new{
         title = self:_status_text(),
         title_align = "center",

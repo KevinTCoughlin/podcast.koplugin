@@ -16,6 +16,7 @@ and debugged on a desktop.
     bin/kopod export podcasts.opml
     bin/kopod retention --on --keep 3 --played-days 7
     bin/kopod clean --dry-run
+    bin/kopod transcript 1 1 --at 754
 
 State lives in $KOPOD_HOME (default ~/.kopod), not in KOReader's settings.
 Not shipped to devices.
@@ -35,6 +36,7 @@ local Library = require("library")
 local Opml = require("feed.opml")
 local Parser = require("feed.parser")
 local Retention = require("retention")
+local Transcript = require("feed.transcript")
 local koaudio = require("koaudio")
 
 math.randomseed(os.time())
@@ -125,6 +127,7 @@ local function episode_label(episode, index, downloaded, position)
     if duration then bits[#bits + 1] = duration end
     if episode.size then bits[#bits + 1] = string.format("%.0f MB", episode.size / 1048576) end
     if downloaded then bits[#bits + 1] = "downloaded" end
+    if episode.transcript then bits[#bits + 1] = "transcript (" .. episode.transcript.kind .. ")" end
     if position and position > 0 then
         bits[#bits + 1] = "at " .. (DateTime.format_duration(position) or "0:00")
     end
@@ -267,6 +270,16 @@ elseif command == "download" then
         os.exit(1)
     end
     library:mark_downloaded(episode, path, size)
+    if episode.transcript then
+        local transcript_path, transcript_err =
+            Transcript.fetch(fetch, episode.transcript, library:transcript_stem(episode))
+        if transcript_path then
+            library:mark_transcript(episode, transcript_path)
+            print("transcript: " .. transcript_path)
+        else
+            print("transcript not saved: " .. tostring(transcript_err))
+        end
+    end
     library:save()
     print(string.format("saved %.1f MB to %s", size / 1048576, path))
     -- As on device: a new download can put the show over its cap.
@@ -364,6 +377,32 @@ elseif command == "clean" then
         print(string.format("%d played episodes with no date start their grace period", #stamps))
     end
 
+elseif command == "transcript" then
+    -- Prints the transcript, fetching it first if it is not kept yet. With
+    -- --at SECONDS, prints only the line spoken then, as now playing shows it.
+    local subscription = subscription_at(positional[2])
+    local wanted = tonumber(positional[3]) or 1
+    local feed = load_feed(subscription.url, wanted)
+    local episode = feed.episodes[wanted] or die("no episode " .. wanted)
+    local path = library:transcript_path(episode)
+    if not path then
+        if not episode.transcript then die("this episode has no transcript") end
+        os.execute("mkdir -p '" .. library.download_dir:gsub("'", "'\\''") .. "'")
+        local err
+        path, err = Transcript.fetch(fetch, episode.transcript, library:transcript_stem(episode))
+        if not path then die("transcript: " .. tostring(err)) end
+        library:mark_transcript(episode, path)
+        library:save()
+    end
+    local parsed, err = Transcript.load(path)
+    if not parsed then die(tostring(err)) end
+    if flags.at then
+        local index = parsed.cues and Transcript.cue_at(parsed.cues, tonumber(flags.at))
+        print(index and parsed.cues[index].text or "(no timed line there)")
+    else
+        print(Transcript.display_text(parsed))
+    end
+
 elseif command == "parse" then
     -- Offline: parse a file that is already on disk. Useful for a feed that
     -- misbehaves, without re-fetching it every time.
@@ -380,8 +419,9 @@ elseif command == "parse" then
 
 else
     print("usage: kopod <add|remove|list|refresh|episodes|download|play|resume|import|export|"
-        .. "retention|clean|parse> [args]")
+        .. "retention|clean|transcript|parse> [args]")
     print("flags: --limit N --seconds N --volume 0-100 --transport curl|koreader")
-    print("       retention: --on --off --keep N --played-days N|never; clean: --dry-run")
+    print("       retention: --on --off --keep N --played-days N|never; clean: --dry-run;")
+    print("       transcript: --at SECONDS")
     os.exit(command and 1 or 0)
 end

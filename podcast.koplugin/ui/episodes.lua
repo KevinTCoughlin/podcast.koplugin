@@ -31,6 +31,7 @@ local FeedCache = require("net.feedcache")
 local Fetch = require("net.fetch")
 local NowPlaying = require("ui/nowplaying")
 local Parser = require("feed.parser")
+local TranscriptView = require("ui/transcript")
 
 local Episodes = {}
 Episodes.__index = Episodes
@@ -215,6 +216,8 @@ function Episodes:_download(episode, feed)
     local path = self.library:episode_path(episode)
     local download_dir = self.library.download_dir
     local url = episode.url
+    local transcript = episode.transcript
+    local transcript_stem = transcript and path:gsub("%.[%w]+$", "")
     local fetch_kind = self.fetch.kind
     local user_agent = self.fetch.user_agent
 
@@ -229,9 +232,16 @@ function Episodes:_download(episode, feed)
                     lfs.mkdir(download_dir)
                 end
                 local ChildFetch = require("net.fetch")
-                local size, err = ChildFetch.new(fetch_kind, { user_agent = user_agent })
-                    :download(url, path)
-                return { size = size, error = err and tostring(err) or nil }
+                local fetch = ChildFetch.new(fetch_kind, { user_agent = user_agent })
+                local size, err = fetch:download(url, path)
+                if err then return { size = size, error = tostring(err) } end
+                -- The transcript comes along with the audio. Failing to get it
+                -- does not fail the download.
+                local transcript_path
+                if transcript then
+                    transcript_path = require("feed.transcript").fetch(fetch, transcript, transcript_stem)
+                end
+                return { size = size, transcript_path = transcript_path }
             end, message)
 
             if not completed then
@@ -246,6 +256,9 @@ function Episodes:_download(episode, feed)
             end
 
             self.library:mark_downloaded(episode, path, result.size)
+            if result.transcript_path then
+                self.library:mark_transcript(episode, result.transcript_path)
+            end
             self.library:save()
             UIManager:show(InfoMessage:new{
                 text = string.format(_("Downloaded %.1f MB."), result.size / 1048576),
@@ -318,6 +331,15 @@ function Episodes:_play(episode, resume)
     }:show()
 end
 
+function Episodes:_show_transcript(episode)
+    TranscriptView.show(episode, {
+        library = self.library,
+        fetch_kind = self.fetch.kind,
+        user_agent = self.fetch.user_agent,
+        title = episode.title,
+    })
+end
+
 function Episodes:_show_actions(episode, feed)
     local downloaded = self.library:is_downloaded(episode)
     local position = self.library:position(episode)
@@ -379,6 +401,18 @@ function Episodes:_show_actions(episode, feed)
                 callback = function()
                     close()
                     self:_play(episode, false)
+                end,
+            },
+        })
+    end
+
+    if episode.transcript or self.library:transcript_path(episode) then
+        table.insert(buttons, {
+            {
+                text = _("Transcript"),
+                callback = function()
+                    close()
+                    self:_show_transcript(episode)
                 end,
             },
         })

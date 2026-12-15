@@ -353,6 +353,96 @@ UIManager:scheduleIn(1, function()
         library:save()
     end)
 
+    step("now playing follows a timed transcript and opens it in a TextViewer", function()
+        local Transcript = require("feed.transcript")
+        local DataStorage = require("datastorage")
+        local stem = DataStorage:getDataDir() .. "/podcasts/smoke-transcript"
+        os.execute("mkdir -p '" .. DataStorage:getDataDir() .. "/podcasts'")
+        local fake = { download = function(_self, _url, path)
+            local handle = assert(io.open(path, "wb"))
+            handle:write("WEBVTT\n\n00:00:00.000 --> 00:02:00.000\n<v Host>Welcome to the show.\n\n" ..
+                "00:02:00.000 --> 00:20:00.000\n<v Guest>Thanks for having me.\n")
+            handle:close()
+            return 100
+        end }
+        local path = assert(Transcript.fetch(fake, { url = "https://example.org/t.vtt", kind = "vtt" }, stem))
+        library:mark_transcript(episode, path)
+
+        player.state = "playing"
+        player.status.elapsed = "130"
+        local screen = NowPlaying.new{ player = player, library = library, episode = episode }
+        screen:show()
+        local text = screen:_status_text()
+        assert(text:find("Guest: Thanks for having me.", 1, true), "cue missing from: " .. text)
+
+        local transcript_button
+        for _, row in ipairs(screen:_buttons()) do
+            for _, button in ipairs(row) do
+                if button.text == require("gettext")("Transcript") then transcript_button = button end
+            end
+        end
+        assert(transcript_button, "no Transcript button on now playing")
+
+        local shown
+        local real_show = UIManager.show
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        local ok, err = pcall(function()
+            transcript_button.callback()
+            assert(screen.dialog == nil, "now playing stayed open under the transcript")
+            assert(shown and shown.text, "no TextViewer was shown")
+            assert(shown.text:find("[2:00] Guest: Thanks", 1, true), "viewer text: " .. tostring(shown.text))
+            -- Closing the viewer comes back to now playing.
+            shown:onClose()
+            assert(screen.dialog, "closing the transcript did not reopen now playing")
+        end)
+        UIManager.show = real_show
+        screen:close()
+        assert(ok, err)
+    end)
+
+    step("the episode actions offer a Transcript", function()
+        local Transcript = require("feed.transcript")
+        local episodes = Episodes.new{
+            library = library,
+            subscription = { url = FEED_URL, title = "Smoke Show" },
+            get_player = function() return player end,
+            user_agent = "podcast.koplugin-smoke/0.1",
+        }
+        local remote = {
+            guid = "smoke-guid-remote", feed_url = FEED_URL, title = "Remote transcript",
+            url = "http://example.org/r.mp3",
+            transcript = Transcript.choose({ { url = "https://example.org/t.srt", type = "application/srt" } }),
+        }
+        local shown
+        local real_show = UIManager.show
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        local ok, err = pcall(function()
+            for _, subject in ipairs({ episode, remote }) do
+                episodes:_show_actions(subject, { episodes = { subject } })
+                local found
+                for _, row in ipairs(shown.buttons) do
+                    for _, button in ipairs(row) do
+                        if button.text == require("gettext")("Transcript") then found = button end
+                    end
+                end
+                assert(found, "no Transcript button for " .. subject.title)
+                UIManager:close(shown)
+            end
+            -- A kept transcript opens straight away, with no network.
+            episodes:_show_transcript(episode)
+            assert(shown and shown.text and shown.text:find("Welcome", 1, true), "kept transcript not shown")
+            UIManager:close(shown)
+        end)
+        UIManager.show = real_show
+        assert(ok, err)
+    end)
+
     step("plugin instantiates and registers a menu", function()
         local Podcasts = require("main")
         local registered

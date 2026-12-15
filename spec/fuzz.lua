@@ -7,6 +7,9 @@ app or a hand-edited file wrote.
              the downloader rely on, and numbers are finite
   opml       OPML import: only http(s) feed URLs, clean titles, no duplicates,
              and export then import gives the same list back
+  transcript SRT, WebVTT, HTML, JSON and text transcripts, declared as the
+             right kind or the wrong one: cues are sorted, timed sanely,
+             bounded and clean, and survive the WebVTT this plugin keeps
   retention  random libraries (corrupt values, paths outside the download
              folder, shared files, a playing episode) through a sweep: nothing
              outside the folder is removed, the playing episode survives, a
@@ -29,6 +32,7 @@ local Library = require("library")
 local Opml = require("feed.opml")
 local Parser = require("feed.parser")
 local Retention = require("retention")
+local Transcript = require("feed.transcript")
 local Xml = require("feed.xml")
 
 local bit = require("bit")
@@ -76,6 +80,10 @@ local TOKENS = {
     "<item>", "</item>", "<entry>", "</entry>", "<outline>", "</outline>", "<outline ",
     "<opml>", "<body>", "<head>", "<title>", "</title>", "xml:base=",
     'xmlUrl="', 'url="', 'type="rss"', 'type="link"', 'text="', "xmlurl", "XMLURL",
+    "-->", " --> ", "WEBVTT", "NOTE ", "STYLE", "<v ", "<v.a b>", "</v>", "00:00:01,000",
+    "00:00:01.000", "99:59:59.999", "1:2", "61", "\\n", "\\u", "\\ud83d", "\\u0000", "{", "}",
+    "[", "]", ",", '"startTime":', '"endTime":', '"body":', '"speaker":', '"segments":',
+    "<cite>", "</cite>", "<time>", "</time>", "<p>", "1e308", "-0", "0.0001",
 }
 
 local function mutate(r, document)
@@ -148,6 +156,20 @@ local OPML_SEEDS = {
     '\239\187\191<opml><body><outline text="Caf\195\169 &#8217;" XMLURL="https://e.example/f"/></body></opml>',
     '<?xml version="1.0" encoding="ISO-8859-1"?><opml><body>' ..
         '<outline text="Caf\233" xmlUrl="http://f.example/f"></outline></body></opml>',
+}
+
+local TRANSCRIPT_SEEDS = {
+    { "srt", "1\r\n00:00:01,000 --> 00:00:04,500\r\nHello <i>there</i>\r\n\r\n" ..
+        "2\n00:00:05,000 --> 00:00:07,000\nTom &amp; Jerry\n\n" },
+    { "vtt", "WEBVTT\n\nNOTE hi\n\nid\n00:01.000 --> 00:04.000 align:start\n<v Alice>Hi.</v>\n\n" ..
+        "00:00:05.000 --> 00:00:08.000\n<v.loud Bob>Yes &lt;3\n" },
+    { "html", "<html><body><cite>Alice:</cite><time>0:00</time><p>Welcome <b>back</b>.</p>" ..
+        "<cite>Bob:</cite><time>01:02:03</time><p>Thanks</p></body></html>" },
+    { "html", "<div><p>Para &mdash; one.</p><p>Two<br>lines</p></div>" },
+    { "json", '{"version":"1.0.0","segments":[{"speaker":"A","startTime":0.5,"endTime":0.9,' ..
+        '"body":"Hello"},{"speaker":"A","startTime":0.9,"endTime":1.2,"body":"world."},' ..
+        '{"speaker":"B","startTime":1.6,"endTime":2.0,"body":"Hi\\u00e9 \\ud83d\\ude00"}]}' },
+    { "text", "Plain transcript.\r\n\r\nSecond paragraph." },
 }
 
 local function finite(value)
@@ -257,6 +279,51 @@ function targets.opml(r)
     check(Opml.import(library, result.feeds) == 0, "second import added feeds")
 end
 
+function targets.transcript(r)
+    local seed = r.pick(TRANSCRIPT_SEEDS)
+    local document = mutate(r, seed[2])
+    local kind = r.chance(0.7) and seed[1] or r.pick({ "srt", "vtt", "html", "json", "text", nil })
+    if r.chance(0.2) then Transcript.decode_json(document) end
+    local parsed = Transcript.parse(document, kind)
+    if not parsed then return end
+    local function clean_text(text, limit)
+        check(type(text) == "string" and text ~= "", "empty text")
+        check(#text <= limit, "text over its cap: " .. #text)
+        check(Xml.valid_utf8(text) == text, "invalid UTF-8")
+    end
+    if parsed.cues then
+        check(#parsed.cues > 0 and #parsed.cues <= Transcript.MAX_CUES, "cue count out of bounds")
+        local previous = -1
+        for _, cue in ipairs(parsed.cues) do
+            check(finite(cue.start) and cue.start >= 0 and cue.start < 360000, "bad start " .. tostring(cue.start))
+            check(finite(cue.stop) and cue.stop >= cue.start, "bad stop " .. tostring(cue.stop))
+            check(cue.start >= previous, "cues out of order")
+            previous = cue.start
+            clean_text(cue.text, Transcript.MAX_CUE_BYTES + 3)
+            check(not cue.text:find("%c"), "control character in a cue")
+        end
+        -- What is kept on the device reads back the same.
+        local body = Transcript.serialize(parsed)
+        local again = Transcript.parse(body, "vtt")
+        check(again and again.cues and #again.cues == #parsed.cues, "kept WebVTT lost cues")
+        for index, cue in ipairs(again.cues) do
+            check(cue.text == parsed.cues[index].text, "kept WebVTT changed a cue's text")
+            check(math.abs(cue.start - parsed.cues[index].start) < 0.002, "kept WebVTT moved a cue")
+        end
+        local probe = r.next() * (previous + 10)
+        local index = Transcript.cue_at(parsed.cues, probe)
+        check(index == nil or parsed.cues[index].start <= probe, "cue_at went past the position")
+        check(index == nil or index == #parsed.cues or parsed.cues[index + 1].start > probe,
+            "cue_at stopped short")
+    else
+        check(type(parsed.text) == "string" and parsed.text ~= "", "untimed without text")
+        check(Xml.valid_utf8(parsed.text) == parsed.text, "invalid UTF-8 in text")
+    end
+    local display = Transcript.display_text(parsed)
+    check(#display <= Transcript.MAX_DISPLAY_BYTES + 100, "display text over its cap")
+    check(Xml.valid_utf8(display) == display, "invalid UTF-8 in display text")
+end
+
 local DOWNLOADS = "/fuzz/podcasts"
 local NASTY_PATHS = {
     "/fuzz/podcasts/../library.lua", "/fuzz/podcasts", "/fuzz/podcasts/", "/fuzz/podcastsX/a.mp3",
@@ -301,6 +368,12 @@ function targets.retention(r)
                 played_at = r.chance(0.8) and odd_or(now - r.int(0, 30) * 86400) or nil,
                 position = r.chance(0.3) and odd_or(r.int(0, 4000)) or nil,
             }
+            -- Transcripts are deleted with their download, and must stay
+            -- inside the folder just the same.
+            if r.chance(0.3) then
+                state.transcript = r.chance(0.3) and r.pick(NASTY_PATHS)
+                    or (DOWNLOADS .. "/" .. feed_index .. "-" .. episode_index .. ".vtt")
+            end
             states[guid] = state
             if path and not playing and r.chance(0.08) then
                 playing = { feed_url = url, guid = guid }
@@ -404,7 +477,7 @@ end
 
 Fuzz.targets = targets
 
-local TARGET_ORDER = { "xml", "feed", "opml", "retention" }
+local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "retention" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

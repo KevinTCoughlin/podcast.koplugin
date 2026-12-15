@@ -206,7 +206,8 @@ function CurlFetch:get(url, opts)
 end
 
 --- Streams `url` into `path`, continuing a partial file if one is there.
--- Returns bytes_now_on_disk, err.
+-- Returns bytes_now_on_disk, err. With `opts.max_bytes`, a file that grows
+-- past it is deleted and the error is "file too large".
 function CurlFetch:download(url, path, opts)
     opts = opts or {}
     local already = file_size(path)
@@ -227,10 +228,19 @@ function CurlFetch:download(url, path, opts)
         parts[#parts + 1] = "-C"
         parts[#parts + 1] = "-"
     end
+    if opts.max_bytes then
+        parts[#parts + 1] = "--max-filesize"
+        parts[#parts + 1] = tostring(math.floor(opts.max_bytes))
+    end
     parts[#parts + 1] = shell_escape(url)
 
     local ok = os.execute(table.concat(parts, " ") .. " >/dev/null 2>&1")
     local size = file_size(path)
+    -- Older curl only enforces --max-filesize against a Content-Length.
+    if opts.max_bytes and size > opts.max_bytes then
+        os.remove(path)
+        return 0, "file too large"
+    end
 
     local succeeded = (ok == true or ok == 0)
     if not succeeded then
@@ -316,15 +326,38 @@ function KoreaderFetch:download(url, path, opts)
     local handle, open_err = io.open(path, mode)
     if not handle then return already, tostring(open_err) end
 
+    local sink = ltn12.sink.file(handle)   -- closes the handle itself
+    local too_large = false
+    if opts.max_bytes then
+        -- Stops the transfer, rather than filling the disk, once a response
+        -- outgrows what the caller will accept.
+        local written, file_sink = already, sink
+        sink = function(chunk, err)
+            if chunk then
+                written = written + #chunk
+                if written > opts.max_bytes then
+                    too_large = true
+                    file_sink(nil)
+                    return nil, "file too large"
+                end
+            end
+            return file_sink(chunk, err)
+        end
+    end
+
     socketutil:set_timeout(opts.timeout or DEFAULT_TIMEOUT, opts.timeout or DEFAULT_TIMEOUT)
     local ok, code = client.request{
         url = url,
         method = "GET",
         headers = headers,
-        sink = ltn12.sink.file(handle),   -- closes the handle itself
+        sink = sink,
     }
     socketutil:reset_timeout()
 
+    if too_large then
+        os.remove(path)
+        return 0, "file too large"
+    end
     code = tonumber(code)
     if not ok then
         local size = file_size(path)
