@@ -93,9 +93,25 @@
   what it has, so turning this on does not list a back catalogue; played
   episodes drop off the list, and the list follows a permanent redirect and
   goes with an unsubscribe.
+- Download queue (Tools → Podcasts → Download queue, "Download on next
+  connect" on an episode, and `kopod queue`). Queued episodes download one at
+  a time, in order, when KOReader reports the network came up (and at once
+  if it is already up), each in a background subprocess with its transcript.
+  The queue is saved with the library and checked entry by entry when read
+  back; it can be reordered (to top, up, down) and cancelled, and cancelling
+  the download in progress keeps its partial file. A failed download is
+  retried on the next run, up to five attempts, after which it waits for
+  "Retry"; a failure that still got part of the file does not count, and
+  the Wi-Fi going down stops the run without counting either. The list
+  shows the download in progress as it grows, from the size of the file on
+  disk, repainting at most every five seconds. Retention never deletes a
+  queued episode, nor one the current run downloaded until the run ends,
+  and sweeps once when the run ends. Downloading an episode by hand takes
+  it out of the queue.
 - `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
-  parser, OPML, transcripts, retention and auto-refresh (`just fuzz`, or
+  parser, OPML, transcripts, retention, auto-refresh and the saved download
+  queue (`just fuzz`, or
   `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed
@@ -127,6 +143,12 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
 - Trimming, tag stripping, attribute parsing, feed discovery, URL resolution
   and `curl -D` header parsing are linear; whitespace runs, unclosed `<` or a
   long `=`-less attribute name each took seconds on 40k-character input.
+- An HTTP error page could end up in an episode. The curl transport (the CLI
+  harness and CI) saved a 404's page as the episode and called it a
+  successful download; it now passes `--fail`. KOReader's own transport
+  reported the error but left the page in the partial file, so the next
+  attempt resumed after it and the episode was corrupt (and the queue would
+  have counted it as progress); the page is now cut back off.
 - The library file kept NaN and infinity as `nan` and `-inf`, which read back
   as nil at best and, for `-inf`, as an error that lost the whole file. They
   are now written as `0/0`, `1/0` and `-1/0`. Found by fuzzing auto-refresh.

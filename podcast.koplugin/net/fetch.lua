@@ -148,6 +148,33 @@ local function file_size(path)
     return size
 end
 
+--- Cuts the file at `path` back to `length` bytes, which is how an error page
+-- that luasocket wrote after a partial download is taken out again. Where the
+-- file cannot be truncated it is deleted, so the next attempt starts over
+-- rather than resuming from the wrong bytes. Returns the size left.
+local function truncate(path, length)
+    if length <= 0 then
+        os.remove(path)
+        return 0
+    end
+    local ok, done = pcall(function()
+        local ffi = require("ffi")
+        if not pcall(require, "ffi/posix_h") then
+            pcall(ffi.cdef, "int open(const char *, int, ...); int ftruncate(int, long); int close(int);")
+        end
+        local fd = ffi.C.open(path, 1)   -- O_WRONLY
+        if fd < 0 then return false end
+        local result = ffi.C.ftruncate(fd, length)
+        ffi.C.close(fd)
+        return result == 0
+    end)
+    if ok and done and file_size(path) == length then return length end
+    os.remove(path)
+    return 0
+end
+
+Fetch.truncate = truncate
+
 local CurlFetch = {}
 CurlFetch.__index = CurlFetch
 
@@ -213,7 +240,9 @@ function CurlFetch:download(url, path, opts)
     local already = file_size(path)
 
     local parts = {
-        "curl", "-sS", "-L",
+        -- --fail: without it an error page (a 404, say) is saved as the
+        -- episode and reported as a successful download.
+        "curl", "-sS", "-L", "--fail",
         "--max-time", tostring(opts.timeout or 0),   -- 0 = no overall limit
         "--connect-timeout", "20",
         -- Give up on a connection that has stalled below 1 KiB/s for 30 s
@@ -372,7 +401,10 @@ function KoreaderFetch:download(url, path, opts)
         return 0, "server ignored Range; retry from the beginning"
     end
     if code ~= 200 and code ~= 206 then
-        return file_size(path), "HTTP " .. tostring(code)
+        -- luasocket wrote the error page into the file too. Take it out, or
+        -- the next attempt resumes after it and the episode is corrupt (and
+        -- the download queue would count the page as progress).
+        return truncate(path, already), "HTTP " .. tostring(code)
     end
     return file_size(path), nil
 end

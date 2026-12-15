@@ -114,6 +114,8 @@ function Library:load()
     self.data.episodes_by_feed = data.episodes_by_feed or {}
     self.data.settings = type(data.settings) == "table" and data.settings or nil
     self.data.new_episodes = type(data.new_episodes) == "table" and data.new_episodes or nil
+    -- Checked entry by entry when it is read (queue.lua).
+    self.data.queue = type(data.queue) == "table" and data.queue or nil
     return true
 end
 

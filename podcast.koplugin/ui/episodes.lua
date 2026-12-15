@@ -31,6 +31,7 @@ local FeedCache = require("net.feedcache")
 local Fetch = require("net.fetch")
 local NowPlaying = require("ui/nowplaying")
 local Parser = require("feed.parser")
+local Queue = require("queue")
 local TranscriptView = require("ui/transcript")
 
 local Episodes = {}
@@ -47,6 +48,7 @@ function Episodes.new(opts)
         get_player = opts.get_player,
         on_play = opts.on_play,
         sweep = opts.sweep,
+        start_queue = opts.start_queue,
         fetch = Fetch.new(nil, { user_agent = opts.user_agent }),
         cache_dir = opts.cache_dir,
         -- The list of new episodes rather than one show's feed.
@@ -86,8 +88,13 @@ function Episodes:_describe(episode)
             parts[#parts + 1] = _("at ") .. (DateTime.format_duration(position) or "0:00")
         end
     end
+    local progress = Queue.progress()
     if self.library:is_downloaded(episode) then
         parts[#parts + 1] = _("downloaded")
+    elseif progress and progress.feed_url == episode.feed_url and progress.guid == episode.guid then
+        parts[#parts + 1] = string.format(_("downloading, %.1f MB"), progress.bytes / 1048576)
+    elseif Queue.contains(self.library, episode) then
+        parts[#parts + 1] = _("queued")
     elseif episode.size then
         parts[#parts + 1] = string.format("%.0f MB", episode.size / 1048576)
     end
@@ -268,6 +275,8 @@ function Episodes:_download(episode, feed)
             if result.transcript_path then
                 self.library:mark_transcript(episode, result.transcript_path)
             end
+            -- Downloaded by hand: the queue has nothing left to do for it.
+            Queue.remove_episode(self.library, episode)
             self.library:save()
             UIManager:show(InfoMessage:new{
                 text = string.format(_("Downloaded %.1f MB."), result.size / 1048576),
@@ -349,6 +358,32 @@ function Episodes:_show_transcript(episode)
     })
 end
 
+--- Adds the episode to the download queue, or takes it out. Adding starts the
+-- queue straight away when the network is already up.
+function Episodes:_toggle_queued(episode, feed)
+    if Queue.contains(self.library, episode) then
+        local index = Queue.find(self.library, episode)
+        Queue.cancel(self.library, index)
+        self.library:save()
+    else
+        local ok, why = Queue.add(self.library, episode)
+        if not ok then
+            show_error(({
+                full = _("The download queue is full."),
+                downloaded = _("This episode is already downloaded."),
+            })[why] or _("This episode cannot be queued."))
+            return
+        end
+        self.library:save()
+        UIManager:show(InfoMessage:new{
+            text = _("Queued. It downloads the next time the Wi-Fi is on."),
+            timeout = 2,
+        })
+        if NetworkMgr:isConnected() and self.start_queue then self.start_queue() end
+    end
+    if feed then self:_refresh_list(feed, episode.guid) end
+end
+
 function Episodes:_show_actions(episode, feed)
     local downloaded = self.library:is_downloaded(episode)
     local position = self.library:position(episode)
@@ -422,6 +457,19 @@ function Episodes:_show_actions(episode, feed)
                 callback = function()
                     close()
                     self:_show_transcript(episode)
+                end,
+            },
+        })
+    end
+
+    if not downloaded then
+        local queued = Queue.contains(self.library, episode)
+        table.insert(buttons, 3, {
+            {
+                text = queued and _("Remove from download queue") or _("Download on next connect"),
+                callback = function()
+                    close()
+                    self:_toggle_queued(episode, feed)
                 end,
             },
         })

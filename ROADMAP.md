@@ -25,10 +25,13 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
 - [x] `just emulator-smoke`: 19 checks inside a real KOReader build, including
       a live feed and a real download through KOReader's own luasec
 - [ ] A real scrubber rather than ±30 s buttons
-- [ ] Download queue and a "download on next connect" mode — an e-reader is
-      usually offline when you decide you want an episode
-- [ ] Live download progress (needs polling the file rather than a blocking
-      subprocess call)
+- [x] Download queue and a "download on next connect" mode — an e-reader is
+      usually offline when you decide you want an episode. One at a time in a
+      background subprocess when the network comes up; saved with the
+      library, reorderable and cancellable; failures retried up to five
+      times; never thinned by retention while queued
+- [x] Live download progress, for queued downloads: the queue polls the file
+      on disk. The Download button still runs in Trapper's blocking subprocess
 
 ## v0.3 — the things that make it usable daily
 

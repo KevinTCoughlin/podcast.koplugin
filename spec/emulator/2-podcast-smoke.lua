@@ -523,6 +523,167 @@ UIManager:scheduleIn(1, function()
         require("net.feedcache").new{}:prune({})
     end, 30)
 
+    step("the episode actions queue a download for the next connection", function()
+        local Queue = require("queue")
+        local episodes = Episodes.new{
+            library = library,
+            subscription = { url = FEED_URL, title = "Smoke Show" },
+            get_player = function() return player end,
+            user_agent = "podcast.koplugin-smoke/0.1",
+        }
+        local queued = { guid = "smoke-queue-1", feed_url = FEED_URL, title = "Queue me",
+            url = "http://example.org/q1.mp3" }
+        local shown
+        local real_show = UIManager.show
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        local function button(text)
+            for _, row in ipairs(shown.buttons or {}) do
+                for _, candidate in ipairs(row) do
+                    if candidate.text == require("gettext")(text) then return candidate end
+                end
+            end
+        end
+        local ok, err = pcall(function()
+            episodes:_show_actions(queued, { episodes = { queued } })
+            local add = button("Download on next connect")
+            assert(add, "no Download on next connect button")
+            add.callback()
+            assert(Queue.contains(library, queued), "the episode was not queued")
+            assert(Queue.contains(Library.new{}, queued), "the queue was not saved")
+            assert(episodes:_describe(queued):find("queued", 1, true), "the row does not say queued")
+            UIManager:close(shown)
+            episodes:_show_actions(queued, { episodes = { queued } })
+            local remove = button("Remove from download queue")
+            assert(remove, "no Remove from download queue button once queued")
+            UIManager:close(shown)
+        end)
+        UIManager.show = real_show
+        assert(ok, err)
+    end)
+
+    step("the download queue list reorders, retries and cancels", function()
+        local Queue = require("queue")
+        local Podcasts = require("main")
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        plugin.library = library
+        for number = 2, 3 do
+            Queue.add(library, { guid = "smoke-queue-" .. number, feed_url = FEED_URL,
+                title = "Queue " .. number, url = "http://example.org/q" .. number .. ".mp3" })
+        end
+        Queue.record_failure(library, { feed_url = FEED_URL, guid = "smoke-queue-3" }, "HTTP 503")
+        library:save()
+        local menu_items = {}
+        plugin:addToMainMenu(menu_items)
+        local entry
+        for _, sub in ipairs(menu_items.podcasts.sub_item_table) do
+            if sub.text_func and sub.text_func():find(require("gettext")("Download queue"), 1, true) then entry = sub end
+        end
+        assert(entry, "no Download queue entry")
+        assert(entry.text_func():find("3"), "the entry does not count the queue: " .. entry.text_func())
+        local view = plugin:_show_queue()
+        assert(view and view.menu, "no queue list")
+        local rows = view.menu.item_table
+        assert(rows[1].action, "no Download now row")
+        assert(rows[2].text == "Queue me" and rows[4].text == "Queue 3", "rows: " .. rows[2].text)
+        assert(rows[4].mandatory == require("gettext")("retry"), "status: " .. tostring(rows[4].mandatory))
+        local dialog = view:_show_actions(rows[4].index, rows[4].entry)
+        local function press(text)
+            for _, row in ipairs(dialog.buttons) do
+                for _, candidate in ipairs(row) do
+                    if candidate.text == require("gettext")(text) then return candidate.callback() end
+                end
+            end
+            error("no " .. text .. " button")
+        end
+        press("Move to top")
+        assert(Queue.entries(library)[1].guid == "smoke-queue-3", "Move to top did not move it")
+        dialog = view:_show_actions(1, Queue.entries(library)[1])
+        press("Retry")
+        assert(Queue.entries(library)[1].attempts == 0, "Retry kept the failure count")
+        dialog = view:_show_actions(1, Queue.entries(library)[1])
+        press("Move down")
+        assert(Queue.entries(library)[2].guid == "smoke-queue-3", "Move down did not move it")
+        for _ = 1, 3 do
+            dialog = view:_show_actions(1, Queue.entries(library)[1])
+            press("Cancel download")
+        end
+        assert(#Queue.entries(Library.new{}) == 0, "cancelling did not empty the saved queue")
+        assert(view.menu == nil, "the list stayed open with nothing in it")
+    end)
+
+    local queue_library, server_pid
+    local queue_episode
+    local QUEUE_AUDIO = string.rep("0123456789", 3000)
+    step("a connection downloads the queue in a background subprocess", function()
+        local DataStorage = require("datastorage")
+        local Queue = require("queue")
+        local socket = require("socket")
+        local ffiutil = require("ffi/util")
+        -- A one-file web server in its own process, so nothing leaves the machine.
+        local server = assert(socket.bind("127.0.0.1", 0))
+        local _ip, port = server:getsockname()
+        local vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nQueued hello.\n"
+        server_pid = ffiutil.runInSubProcess(function()
+            server:settimeout(60)
+            for _ = 1, 6 do
+                local client = server:accept()
+                if not client then break end
+                client:settimeout(10)
+                local request = client:receive("*l") or ""
+                repeat local line = client:receive("*l") until not line or line == ""
+                local body = request:find("%.vtt") and vtt or QUEUE_AUDIO
+                client:send("HTTP/1.1 200 OK\r\nContent-Length: " .. #body ..
+                    "\r\nConnection: close\r\n\r\n" .. body)
+                client:close()
+            end
+        end)
+        server:close()
+        assert(server_pid, "could not start the test server")
+
+        queue_library = Library.new{
+            path = DataStorage:getSettingsDir() .. "/podcast-queue-smoke.lua",
+            download_dir = DataStorage:getDataDir() .. "/podcasts-queue-smoke",
+        }
+        queue_library:subscribe("http://127.0.0.1/feed.xml", { title = "Queue Smoke" })
+        queue_episode = {
+            guid = "q1", feed_url = "http://127.0.0.1/feed.xml", title = "Queued episode",
+            url = "http://127.0.0.1:" .. port .. "/q1.mp3", size = #QUEUE_AUDIO,
+            transcript = { url = "http://127.0.0.1:" .. port .. "/q1.vtt", kind = "vtt" },
+        }
+        assert(Queue.add(queue_library, queue_episode), "could not queue")
+        queue_library:save()
+
+        local Podcasts = require("main")
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        plugin.library = queue_library
+        plugin:onNetworkConnected()
+        assert(plugin._on_connect, "no download was scheduled")
+    end)
+
+    step_when("the queued episode lands with its transcript", function()
+        return queue_library and queue_library:is_downloaded(queue_episode)
+    end, function()
+        local Queue = require("queue")
+        if server_pid then
+            local ffiutil = require("ffi/util")
+            ffiutil.terminateSubProcess(server_pid)
+            ffiutil.isSubProcessDone(server_pid, true)
+        end
+        assert(queue_library:is_downloaded(queue_episode), "the episode was not downloaded")
+        local path = queue_library:episode(queue_episode).path
+        local handle = assert(io.open(path, "rb"))
+        local body = handle:read("*a")
+        handle:close()
+        assert(body == QUEUE_AUDIO, "downloaded " .. #body .. " bytes, not " .. #QUEUE_AUDIO)
+        local transcript = queue_library:transcript_path(queue_episode)
+        assert(transcript, "the transcript did not come with it")
+        assert(#Queue.entries(Library.new{ path = queue_library.path }) == 0, "the queue was not emptied and saved")
+        assert(not Queue.is_running(), "the run did not end")
+    end, 40)
+
     step("now playing follows a timed transcript and opens it in a TextViewer", function()
         local Transcript = require("feed.transcript")
         local DataStorage = require("datastorage")

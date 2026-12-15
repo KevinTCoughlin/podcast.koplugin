@@ -15,7 +15,9 @@ Off by default. When on, two rules apply to each subscribed show:
 
 And the policy that decides what is safe:
 
-  * **The episode playing now is never deleted,** by either rule.
+  * **The episode playing now is never deleted,** by either rule, and nor
+    is an episode in the download queue -- waiting, or downloaded by the
+    queue run still in progress (`Queue.protected`).
   * **A partly played episode is never deleted by the grace rule,** which only
     takes played ones.
   * **Past the cap, a partly played episode goes only if it is the oldest
@@ -69,7 +71,9 @@ end
 -- `opts.settings` overrides the library's own (used by "Clean up now" and
 -- tests); `opts.now` is the clock; `opts.playing` is the episode playing now
 -- (its feed_url and guid) and `opts.playing_path` the file the player has
--- open. Returns `deletions`, a list of { feed_url, guid, state, reason } with
+-- open; `opts.protected` is a set of "feed_url\0guid" keys never to delete,
+-- by default the download queue's (`Queue.protected`). Returns `deletions`, a
+-- list of { feed_url, guid, state, reason } with
 -- reason "played" or "cap", and `stamps`, the played episodes whose grace
 -- period starts now.
 function Retention.plan(library, opts)
@@ -83,8 +87,12 @@ function Retention.plan(library, opts)
     local grace = settings.played_days and number_or(settings.played_days, nil)
     local playing = opts.playing
     local playing_path = opts.playing_path
+    local protected = opts.protected or require("queue").protected(library)
 
+    -- "Playing" stands for everything that must stay: the episode playing,
+    -- and the queue's.
     local function is_playing(feed_url, guid, state)
+        if protected[feed_url .. "\0" .. guid] then return true end
         if playing_path and state.path == playing_path then return true end
         return playing ~= nil and playing.guid == guid
             and (playing.feed_url == nil or playing.feed_url == feed_url)

@@ -21,6 +21,8 @@ local Episodes = require("ui/episodes")
 local Library = require("library")
 local NowPlaying = require("ui/nowplaying")
 local Player = require("koaudio.player")
+local Queue = require("queue")
+local QueueView = require("ui/queue")
 local Retention = require("retention")
 local Subscriptions = require("ui/subscriptions")
 
@@ -65,6 +67,7 @@ function Podcasts:_subscriptions()
         -- episode list has been closed.
         on_play = function(episode) self.playing_episode = episode end,
         sweep = function() return self:_sweep() end,
+        start_queue = function() return self:_start_queue() end,
     }
 end
 
@@ -77,7 +80,9 @@ function Podcasts:_sweep(quiet)
         playing = self.playing_episode
         playing_path = self.player.item and self.player.item.url
     end
-    local result = Retention.sweep(self.library, { playing = playing, playing_path = playing_path })
+    local result = Retention.sweep(self.library, {
+        playing = playing, playing_path = playing_path, protected = Queue.protected(self.library),
+    })
     if result.changed then self.library:save() end
     if #result.deleted > 0 and not quiet then
         UIManager:show(InfoMessage:new{
@@ -183,10 +188,25 @@ function Podcasts:onNetworkConnected()
     if self._on_connect then UIManager:unschedule(self._on_connect) end
     self._on_connect = function()
         self._on_connect = nil
+        self:_start_queue()
         self:_auto_refresh()
     end
     UIManager:scheduleIn(AutoRefresh.CONNECT_DELAY, self._on_connect)
 end
+
+--- The Wi-Fi is going, or has gone: stop what needs it now rather than let it
+-- time out. A download stopped this way keeps its partial file and is not
+-- counted as a failure.
+function Podcasts:onNetworkDisconnecting()
+    if self._on_connect then
+        UIManager:unschedule(self._on_connect)
+        self._on_connect = nil
+    end
+    Queue.stop()
+    AutoRefresh.cancel()
+end
+
+Podcasts.onNetworkDisconnected = Podcasts.onNetworkDisconnecting
 
 --- A small notification, not a dialog: it does not take the page away from
 -- whatever is being read.
@@ -214,6 +234,41 @@ function Podcasts:_auto_refresh(force)
             end
         end,
     })
+end
+
+--- Starts downloading the queue in the background, if there is anything to
+-- download and no run already. Returns Queue.start's result.
+function Podcasts:_start_queue()
+    return Queue.start(self.library, {
+        user_agent = USER_AGENT,
+        sweep = function() self:_sweep() end,
+        -- Progress repaints on the queue list's own, slower timer.
+        on_item = function()
+            if self.queue_view then self.queue_view:refresh(true) end
+        end,
+        on_finished = function(summary)
+            if self.queue_view then self.queue_view:refresh(true) end
+            if summary.stopped then return end
+            local downloaded, failed = #summary.downloaded, #summary.failed
+            if downloaded == 0 and failed == 0 then return end
+            local text = string.format(_("Podcasts: downloaded %d episodes"), downloaded)
+            if failed > 0 then text = text .. string.format(_(", %d failed"), failed) end
+            notify(text)
+        end,
+    })
+end
+
+function Podcasts:_show_queue()
+    local NetworkMgr = require("ui/network/manager")
+    self.queue_view = QueueView.new{
+        library = self.library,
+        start = function()
+            NetworkMgr:runWhenOnline(function() self:_start_queue() end)
+        end,
+        stop = function() Queue.stop() end,
+    }
+    if not self.queue_view:show() then self.queue_view = nil end
+    return self.queue_view
 end
 
 function Podcasts:_auto_refresh_menu()
@@ -308,6 +363,7 @@ function Podcasts:_show_new_episodes()
         get_player = function() return self:_get_player() end,
         on_play = function(episode) self.playing_episode = episode end,
         sweep = function() return self:_sweep() end,
+        start_queue = function() return self:_start_queue() end,
         user_agent = USER_AGENT,
         inbox = true,
     }
@@ -366,8 +422,19 @@ function Podcasts:addToMainMenu(menu_items)
                     if count == 0 then return _("New episodes") end
                     return string.format(_("New episodes (%d)"), count)
                 end,
-                separator = true,
                 callback = function() self:_show_new_episodes() end,
+            },
+            {
+                text_func = function()
+                    local count = #Queue.entries(self.library)
+                    if count == 0 then return _("Download queue") end
+                    if Queue.is_running() then
+                        return string.format(_("Download queue (%d, downloading)"), count)
+                    end
+                    return string.format(_("Download queue (%d)"), count)
+                end,
+                separator = true,
+                callback = function() self:_show_queue() end,
             },
             {
                 text = _("Add a podcast"),
