@@ -38,6 +38,17 @@ app or a hand-edited file wrote.
              always a 0.05 step in [0.8, 2], a label reads back as its rate,
              nothing ever raises, and the saved position is never a zero, a
              junk value, or more than 15 s of the episode behind
+  sleep      the sleep timer's state over random sequences on a fake clock
+             and player: N minutes (and junk durations), end of chapter
+             (random and junk chapter lists, lengths) and end of episode;
+             pauses, resumes, speed changes, seeks anywhere, hand-set
+             volumes, junk positions, ticks a second or a background
+             interval apart. Never raises; time left is finite, never
+             negative, and nil exactly when off; minutes count wall time
+             played and never paused time, and fire exactly when that runs
+             out; a chapter or episode timer fires only at or past its stop,
+             which is always a chapter start or the episode's end; the fade
+             never raises the volume, and cancelling puts it back
   search     podcast-directory answers (iTunes Search API JSON) mutated and
              built at random with odd field types, and search terms of any
              bytes: never raises, only clean http(s) feed URLs a subscription
@@ -72,6 +83,7 @@ local Opml = require("feed.opml")
 local Parser = require("feed.parser")
 local Retention = require("retention")
 local Scrub = require("scrub")
+local SleepTimer = require("sleeptimer")
 local Speed = require("speed")
 local Player = require("koaudio.player")
 local Transcript = require("feed.transcript")
@@ -1372,10 +1384,155 @@ function targets.search(r)
     end
 end
 
+local SLEEP_DURATIONS = { 0, -1, 0 / 0, math.huge, "30", {}, true, 1e9, 0.01, 1 }
+local SLEEP_POSITIONS = { "x", "", "nan", "-5", "inf", "1e400", false }
+
+function targets.sleep(r)
+    local now = r.int(0, 1e6)
+    local timer = SleepTimer.new{ clock = function() return now end, fade_seconds = r.pick({ 60, 60, 10, 0 }) }
+    local player = {
+        state = r.chance(0.8) and "playing" or "paused",
+        position = r.next() * 4000, speed = r.pick(Speed.STEPS), volume = r.int(0, 100),
+        caps = { volume = r.chance(0.7) }, variable = r.chance(0.8), junk = false,
+    }
+    function player:capabilities() return self.caps end
+    function player:can_change_speed() return self.variable end
+    function player:set_volume(level)
+        check(type(level) == "number" and level == level, "set a junk volume")
+        self.volume = level
+    end
+    local function report()
+        player.status = { elapsed = player.junk and r.pick(SLEEP_POSITIONS) or tostring(math.floor(player.position)) }
+    end
+    report()
+    local function rate() return player.variable and player.speed or 1 end
+
+    local duration = r.chance(0.8) and r.int(60, 7200) or r.pick(SLEEP_DURATIONS)
+    local raw = {}
+    for index = 1, r.int(0, 8) do
+        raw[index] = r.chance(0.9) and { start = r.next() * 7200 } or { start = r.pick(SLEEP_DURATIONS) }
+    end
+    local chapters = r.chance(0.8) and Chapters.normalize(raw) or r.pick({ {}, false, raw })
+    if chapters == false then chapters = nil end
+
+    -- The model: wall seconds a minutes timer has left, and the volume to
+    -- come back to.
+    local model_left, volume_before, manual = nil, nil, false
+
+    for _ = 1, r.int(1, 200) do
+        local action = r.int(1, 24)
+        if action == 1 then
+            local minutes = r.chance(0.8) and r.pick(SleepTimer.CHOICES) / r.pick({ 1, 15, 60 }) or r.pick(SLEEP_DURATIONS)
+            local was_active = timer:is_active()
+            if timer:start_minutes(minutes, player) then
+                model_left, volume_before, manual = minutes * 60, player.volume, false
+            else
+                check(timer:is_active() == was_active, "a refused start changed the timer")
+            end
+        elseif action == 2 or action == 3 then
+            local ok
+            if action == 2 then
+                ok = timer:start_chapter(chapters, duration, player)
+            else
+                ok = timer:start_episode(duration, player)
+            end
+            if ok then
+                model_left, volume_before, manual = nil, player.volume, false
+                check(timer.target > (tonumber(player.status.elapsed) or -1), "a stop behind the position")
+            end
+        elseif action == 4 then
+            local was_fading, base = timer:is_fading(), timer.fade_base
+            timer:cancel(player)
+            if was_fading and not manual then check(player.volume == base, "cancel did not restore the volume") end
+            model_left = nil
+        elseif action == 5 then
+            player.state = player.state == "paused" and "playing" or "paused"
+            timer:observe(player.state)
+        elseif action == 6 then
+            player.speed = r.pick(Speed.STEPS)
+        elseif action == 7 then
+            player.position = r.chance(0.9) and r.next() * 8000 or 0
+            report()
+        elseif action == 8 then
+            player.volume = r.int(0, 100)
+            manual = true
+        elseif action == 9 then
+            player.junk = r.chance(0.3)
+            report()
+        else
+            -- Time passes: a second at a time near the end, or a background
+            -- interval, or a long gap with no tick in between.
+            local dt = r.chance(0.6) and 1 or r.chance(0.7) and r.int(2, 5) or r.int(6, 900)
+            now = now + dt
+            if player.state == "playing" then player.position = player.position + dt * rate() end
+            report()
+            if model_left and player.state ~= "paused" then model_left = model_left - dt end
+            local mode, target = timer.mode, timer.target
+            local result = timer:tick(player)
+            local at = tonumber(player.status.elapsed)
+            if result == "expired" then
+                if mode == "minutes" then
+                    check(model_left <= 0, "a minutes timer fired with " .. tostring(model_left) .. " s left")
+                else
+                    check(at and at >= timer.target, "fired before its stop: at " .. tostring(at) ..
+                        ", stop " .. tostring(timer.target))
+                end
+                -- What the owner does: stop, then cancel.
+                local base = timer.fade_base
+                player.state = "stopped"
+                timer:cancel(player)
+                if base and not manual then check(player.volume == base, "the fade was not put back") end
+                if not manual and volume_before then
+                    check(player.volume == volume_before, "the volume changed across the timer")
+                end
+                model_left = nil
+                player.state = "playing"
+                timer:observe("playing")
+            elseif mode == "minutes" then
+                check(model_left > 0, "a minutes timer outlived its time: " .. tostring(model_left))
+                check(math.abs(timer:remaining(player) - model_left) < 1e-6,
+                    string.format("time left %s, should be %s", tostring(timer:remaining(player)), tostring(model_left)))
+            elseif mode and at and not player.junk then
+                check(at < timer.target or target ~= timer.target or timer.mode == "chapter",
+                    "past the stop and did not fire")
+            end
+            if result == "fading" and not manual then
+                -- The level follows the time left (a slower speed or a step
+                -- back raises it again), and never passes where it began.
+                local base = timer.fade_base
+                local expected = math.min(base, math.floor(base * timer:remaining(player)
+                    / math.max(1, timer.fade_length)))
+                check(player.volume == expected, string.format("faded to %s, not %s", player.volume, expected))
+                check(player.volume <= base and base == volume_before, "faded above the start")
+            end
+        end
+
+        -- Always.
+        local remaining = timer:remaining(player)
+        check((remaining == nil) == not timer:is_active(), "time left and being on disagree")
+        if remaining then
+            check(finite(remaining) and remaining >= 0, "time left " .. tostring(remaining))
+            local minutes = timer:remaining_minutes(player)
+            check(minutes == math.floor(minutes) and minutes >= 0, "minutes " .. tostring(minutes))
+            check(type(timer:describe(player)) == "string", "no description")
+        end
+        local wake = timer:next_wake(player)
+        check(wake == nil or (finite(wake) and wake >= 0), "wake " .. tostring(wake))
+        if timer.mode == "chapter" or timer.mode == "episode" then
+            local known = timer.target == timer.duration
+            for _, chapter in ipairs(timer.chapters or {}) do
+                if chapter.start == timer.target then known = true end
+            end
+            check(known, "a stop that is neither a chapter start nor the end: " .. tostring(timer.target))
+        end
+        check(player.volume >= 0 and player.volume <= 100, "volume out of range: " .. tostring(player.volume))
+    end
+end
+
 Fuzz.targets = targets
 
 local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
-    "scrub", "speed", "search" }
+    "scrub", "speed", "sleep", "search" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

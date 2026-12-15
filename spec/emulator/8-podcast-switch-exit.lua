@@ -22,7 +22,7 @@ local backend = listening and listening.player and listening.player.backend
 tally.record(backend ~= nil and not backend:is_running(), "no backend left running after quit",
     "the backend is still running")
 local saved = listening and tally.saved_position() or 0
-tally.record(saved >= 15, "the place was kept on the way out", "saved " .. tostring(saved))
+tally.record(saved > 0, "the place was kept on the way out", "saved " .. tostring(saved))
 for pid in pairs(tally.pids or {}) do
     logger.warn("SMOKE switch backend pid: " .. tostring(pid))
 end

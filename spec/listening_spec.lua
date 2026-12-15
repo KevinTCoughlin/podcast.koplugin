@@ -9,6 +9,7 @@
 -- run (`just emulator-smoke`, 2-podcast-switch.lua) does the same in a real
 -- KOReader with real screens.
 
+local Chapters = require("feed.chapters")
 local Library = require("library")
 local NullBackend = require("koaudio.backends.null")
 local Player = require("koaudio.player")
@@ -123,19 +124,23 @@ for name, stub in pairs(STUBS) do package.loaded[name] = stub end
 for _, name in ipairs(UNDER_TEST) do package.loaded[name] = nil end
 local Podcasts = require("main")
 local Listening = require("listening")
+local SleepTimer = require("sleeptimer")
 
 local EPISODE = { guid = "g-1", feed_url = "http://x.example/feed.xml", title = "Episode One",
     url = "http://x.example/1.mp3", duration = 1800 }
 
---- A backend whose position advances one second per wall second while it
+--- A backend whose position advances at its rate per wall second while it
 -- plays, floored as mpv_control.lua writes it.
 local function moving_backend()
     local backend = NullBackend.new{}
     backend.position, backend.last = 0, clock.now
     local function advance(self)
-        if self.running and not self.paused then self.position = self.position + (clock.now - self.last) end
+        if self.running and not self.paused then
+            self.position = self.position + (clock.now - self.last) * (self.speed or 1)
+        end
         self.last = clock.now
     end
+    function backend:set_speed(rate) advance(self); return NullBackend.set_speed(self, rate) end
     function backend:play(item, opts)
         self.position, self.last, self.paused = 0, clock.now, false
         return NullBackend.play(self, item, opts)
@@ -159,6 +164,7 @@ local function fresh_process()
     Listening._reset_shared()
     local library = fresh_library()
     local listening = Listening.shared{ library = library }
+    listening.sleep = SleepTimer.new{ clock = function() return clock.now end }
     listening.built = 0
     listening._new_player = function()
         listening.built = listening.built + 1
@@ -351,6 +357,179 @@ describe("Playback across the file manager and the reader", function()
         assert_.falsy(entry(fm, "Now playing").enabled_func())
         assert_.nil_(listening:show_now_playing())
         assert_.contains(UI:last("InfoMessage").text, "Nothing is playing")
+    end)
+end)
+
+local CHAPTERS = Chapters.normalize({
+    { start = 0, title = "Cold open" }, { start = 120, title = "Interview" }, { start = 900, title = "Mail" },
+})
+
+local function saved(library)
+    return Library.new{ path = library.path, download_dir = library.download_dir }:position(EPISODE)
+end
+
+--- Every button text in a ButtonDialog's rows.
+local function texts(dialog)
+    local list = {}
+    for _, row in ipairs(dialog.buttons) do
+        for _, button in ipairs(row) do list[#list + 1] = button.text end
+    end
+    return list
+end
+
+local function button(dialog, text)
+    for _, row in ipairs(dialog.buttons) do
+        for _, b in ipairs(row) do
+            if b.text == text then return b end
+        end
+    end
+end
+
+describe("The sleep timer across screens", function()
+    it("fires with Now playing closed and a book open: keeps the place, stops, says so, restores the volume", function()
+        local listening, library = fresh_process()
+        local fm = instance("filemanager")
+        local player = play(fm)
+        listening.now_playing:close()
+        switch(fm, "reader")
+        local volume = player.volume
+        assert_.truthy(listening:set_sleep(15))
+        UI.advance(899)
+        assert_.truthy(listening:is_active(), "stopped early")
+        assert_.truthy(player.volume < 5, "no fade in the last minute: " .. player.volume)
+        UI.advance(2)
+        assert_.falsy(listening:is_active(), "the timer never fired")
+        assert_.falsy(player.backend:is_running())
+        assert_.contains(UI:last("InfoMessage").text, "Sleep timer")
+        assert_.truthy(math.abs(saved(library) - 900) <= 1, "saved " .. saved(library))
+        assert_.equal(volume, player.volume, "the next episode would start faded")
+        assert_.falsy(listening.sleep:is_active())
+        assert_.equal(0, UI:count(listening._background))
+    end)
+
+    it("at 1.5×, stops at the end of the chapter after its media time over the speed", function()
+        local listening, library = fresh_process()
+        local fm = instance("filemanager")
+        local player = fm:_get_player()
+        player:set_speed(1.5)
+        play(fm)
+        UI.advance(100)
+        -- 150 s into the episode; the chapter ends at 900: 750 media
+        -- seconds, 500 wall seconds at 1.5×.
+        assert_.truthy(listening:set_sleep("chapter", { chapters = CHAPTERS, duration = 1800 }))
+        assert_.equal(9, listening:sleep_minutes())
+        assert_.contains(listening:sleep_text(), "end of chapter")
+        UI.advance(499)
+        assert_.truthy(listening:is_active(), "stopped before the chapter ended")
+        UI.advance(2)
+        assert_.falsy(listening:is_active(), "did not stop at the end of the chapter")
+        local at = saved(library)
+        assert_.truthy(at >= 900 and at <= 902, "saved " .. at)
+    end)
+
+    it("at 1.5×, a timer of minutes still counts wall minutes", function()
+        local listening, library = fresh_process()
+        local fm = instance("filemanager")
+        fm:_get_player():set_speed(1.5)
+        play(fm)
+        listening:set_sleep(30)
+        UI.advance(1799)
+        assert_.truthy(listening:is_active())
+        UI.advance(2)
+        assert_.falsy(listening:is_active())
+        assert_.truthy(math.abs(saved(library) - 2700) <= 2, "saved " .. saved(library))
+    end)
+
+    it("holds its minutes while paused", function()
+        local listening = fresh_process()
+        local player = play(instance("filemanager"))
+        listening:set_sleep(15)
+        UI.advance(300)
+        player:pause()
+        UI.advance(600)
+        assert_.equal(10, listening:sleep_minutes())
+        player:resume()
+        UI.advance(599)
+        assert_.truthy(listening:is_active(), "the paused time was counted")
+        UI.advance(2)
+        assert_.falsy(listening:is_active())
+    end)
+
+    it("is cancelled by Stop on Now playing, by Stop playback, and by the episode ending", function()
+        local listening = fresh_process()
+        local fm = instance("filemanager")
+        play(fm)
+        listening:set_sleep(15)
+        button(UI:last("ButtonDialog"), "Stop").callback()
+        assert_.falsy(listening.sleep:is_active(), "Now playing's Stop left the timer running")
+
+        play(fm)
+        listening:set_sleep(15)
+        entry(fm, "Stop playback").callback()
+        assert_.falsy(listening.sleep:is_active())
+
+        local player = play(fm)
+        listening:set_sleep(15)
+        listening.now_playing:close()
+        player.backend.running = false
+        UI.advance(10)
+        assert_.falsy(listening.sleep:is_active(), "outlived the episode")
+    end)
+
+    it("keeps a timer of minutes for the next episode, but not an end-of-chapter one", function()
+        local listening = fresh_process()
+        local fm = instance("filemanager")
+        play(fm)
+        listening:set_sleep(15)
+        play(fm, { guid = "g-2", title = "Two", url = "http://x.example/2.mp3", duration = 1800 })
+        assert_.equal("minutes", listening.sleep.mode)
+        UI.advance(10)
+        listening:set_sleep("episode", { duration = 1800 })
+        assert_.equal("episode", listening.sleep.mode)
+        play(fm, { guid = "g-3", title = "Three", url = "http://x.example/3.mp3", duration = 1800 })
+        assert_.falsy(listening.sleep:is_active())
+    end)
+
+    it("is offered on Now playing, the chapter end only with chapters", function()
+        local listening = fresh_process()
+        local fm = instance("filemanager")
+        play(fm)
+        local screen = listening.now_playing
+        assert_.truthy(button(UI:last("ButtonDialog"), "Sleep timer"), "no Sleep timer button")
+        local chooser = screen:_choose_sleep()
+        local offered = table.concat(texts(chooser), "|")
+        for _, minutes in ipairs(SleepTimer.CHOICES) do
+            assert_.contains(offered, minutes .. " min")
+        end
+        assert_.contains(offered, "End of episode")
+        assert_.falsy(offered:find("End of chapter", 1, true), "End of chapter without chapters")
+        assert_.falsy(button(chooser, "Turn off").enabled, "Turn off with no timer")
+        assert_.falsy(chooser.title:find("cannot fade", 1, true))
+        button(chooser, "30 min").callback()
+        assert_.equal(30, listening:sleep_minutes())
+        assert_.truthy(button(UI:last("ButtonDialog"), "Sleep: 30 min"), "the button does not show the time")
+        assert_.contains(UI:last("ButtonDialog").title, "Sleep timer: 30 min")
+
+        screen.chapters = CHAPTERS
+        UI.advance(5)
+        chooser = screen:_choose_sleep()
+        assert_.truthy(button(chooser, "End of chapter"), "no End of chapter with chapters")
+        assert_.truthy(button(chooser, "Turn off").enabled)
+        button(chooser, "End of chapter").callback()
+        assert_.equal("chapter", listening.sleep.mode)
+        chooser = screen:_choose_sleep()
+        button(chooser, "Turn off").callback()
+        assert_.falsy(listening.sleep:is_active())
+        listening:stop()
+    end)
+
+    it("says it will just stop on a backend that cannot change the volume live", function()
+        local listening = fresh_process()
+        local player = play(instance("filemanager"))
+        player.backend.capabilities = { pause = true, seek = true, volume = false }
+        local chooser = listening.now_playing:_choose_sleep()
+        assert_.contains(chooser.title, "cannot fade the volume")
+        listening:stop()
     end)
 end)
 

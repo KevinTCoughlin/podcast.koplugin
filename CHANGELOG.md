@@ -154,6 +154,22 @@
   control is shown only where the backend can change speed (mpv today), never
   for a stream. `kopod play --speed 1.5` (or `150%`) for one run, and
   `kopod speed` to see or set a show's speed and the default.
+- Sleep timer on now playing (`sleeptimer.lua`): 15, 30, 45, 60 or 90
+  minutes, the end of the chapter (for an episode with chapters) or the end
+  of the episode. Minutes are wall time, so 30 minutes at 1.5× is still 30
+  minutes; the end of a chapter or episode is the media time to it divided by
+  the speed, and follows a speed change or a seek into another chapter.
+  Paused time does not count: the minutes stop at a pause and run again on
+  resume, and a timer set while paused starts on resume. The last minute
+  fades out where the backend has live volume (mpv); elsewhere the chooser
+  says it will just stop. When it fires the position is saved, playback
+  stops, the volume is put back, and a message says so. Stop, Stop playback
+  and the end of the episode cancel it; another episode keeps a timer of
+  minutes but not an end-of-chapter or end-of-episode one. It belongs to
+  `listening.lua`, so it runs on with now playing closed and a book open; the
+  background tick comes early when the timer is due. `sleep` fuzz target, and
+  emulator steps that use the chooser on the real widgets and let an
+  end-of-chapter timer at 1.5× stop playback in the reader.
 - `koaudio` (changed here first; see "Not yet"): a `speed` capability.
   `Player:set_speed(rate)` (clamped to 0.25–4, remembered for the next
   `play()` like the volume, refused for a live stream and where the backend
@@ -166,8 +182,8 @@
 - `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
   parser, OPML, transcripts, chapters (JSON and ID3), retention,
-  auto-refresh, the saved download queue, the scrubber, playback speed and
-  directory search (`just fuzz`, or
+  auto-refresh, the saved download queue, the scrubber, playback speed, the
+  sleep timer and directory search (`just fuzz`, or
   `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed
@@ -261,6 +277,7 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
 ### Not yet
 - Only the mpv audio backend exists, so playback does not work on any e-reader.
   Everything else — subscribing, refreshing, downloading — does.
-- The `koaudio` playback-speed change was made in this copy. It has to land in
-  shoutkit.koplugin, where `koaudio` is authored, and be published from there
-  (`just publish-koaudio`) before the next `just vendor-koaudio` here.
+- The `koaudio` playback-speed change was made in this copy and has landed in
+  shoutkit.koplugin, where `koaudio` is authored (shoutkit #7). It still has
+  to be published from there (`just publish-koaudio`) before the next
+  `just vendor-koaudio` here.

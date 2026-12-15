@@ -1,6 +1,8 @@
--- Plays an episode in real KOReader and moves between the file manager and
--- books, checking that it survives every switch, keeps its place in the
--- background, and stops on exit. Not shipped; a dev harness, run by
+-- Plays an episode at 1.5× in real KOReader and moves between the file
+-- manager and books, checking that it survives every switch, keeps its place
+-- in the background, that the sleep timer's chooser works on the real
+-- widgets and the timer fires from the background tick in the reader, and
+-- that it stops on exit. Not shipped; a dev harness, run by
 -- `tools/emulator.sh smoke` in its own KOReader process after the widget
 -- smoke test.
 --
@@ -142,8 +144,9 @@ local function close_leftovers()
     end
 end
 
---- Without a URL: a backend whose position follows the wall clock while it
--- plays, so the background save has something to save.
+--- Without a URL: a backend whose position follows the wall clock at its
+-- rate while it plays, so the background save and the sleep timer have
+-- something to go by.
 local function wall_clock_backend()
     local NullBackend = require("koaudio.backends.null")
     local backend = NullBackend.new{}
@@ -162,7 +165,7 @@ local function wall_clock_backend()
         if not self.running then return { state = "stopped" } end
         local now = paused_at or os.time()
         return { state = paused_at and "paused" or "playing",
-            elapsed = tostring(now - started - paused_for), duration = "600" }
+            elapsed = tostring(math.floor((now - started - paused_for) * (self.speed or 1))), duration = "600" }
     end
     return backend
 end
@@ -183,6 +186,7 @@ local steps = {
         end
         player = fm_instance:_get_player()
         logger.warn("SMOKE switch backend: " .. tostring(player.backend_name))
+        assert(player:set_speed(1.5), "the backend cannot change speed")
         -- As ui/episodes.lua does: the player, then the owner.
         assert(player:play{ url = EPISODE.url, title = EPISODE.title, kind = "file" })
         listening:started(EPISODE)
@@ -262,6 +266,65 @@ local steps = {
     end },
 
     { "after resume: still playing", function() assert_playing("resumed") end },
+
+    { "the sleep timer's chooser on Now playing, with the real widgets", function()
+        menu_entry(plugin_of(ReaderUI.instance), "Now playing").callback()
+        local screen = listening.now_playing
+        assert(screen and screen.dialog, "Now playing did not open")
+        local function find(dialog, text)
+            for _, row in ipairs(dialog.buttons) do
+                for _, b in ipairs(row) do if b.text == text then return b end end
+            end
+        end
+        assert(find(screen.dialog, "Sleep timer"), "no Sleep timer button")
+        local chooser = screen:_choose_sleep()
+        for _, text in ipairs({ "15 min", "30 min", "45 min", "60 min", "90 min", "End of episode", "Turn off" }) do
+            assert(find(chooser, text), "the chooser has no " .. text)
+        end
+        find(chooser, "30 min").callback()
+        assert(listening:sleep_minutes() == 30, "30 min was not set: " .. tostring(listening:sleep_minutes()))
+        assert(find(screen.dialog, "Sleep: 30 min"), "Now playing does not show the timer")
+        find(screen:_choose_sleep(), "Turn off").callback()
+        assert(not listening.sleep:is_active(), "Turn off left it on")
+        screen:close()
+    end },
+
+    { "at 1.5×, the end of a chapter stops it from the background tick in the reader", function()
+        assert(not listening.now_playing, "Now playing is open")
+        player:tick()
+        local at = tonumber(player.status.elapsed)
+        local Chapters = require("feed.chapters")
+        -- Six media seconds to the next chapter: four wall seconds at 1.5×.
+        tally.chapter_end = at + 6
+        tally.volume = player.volume
+        assert(listening:set_sleep("chapter", {
+            chapters = Chapters.normalize({ { start = 0 }, { start = tally.chapter_end } }), duration = 600,
+        }), "the chapter timer was refused")
+        assert(listening.sleep:remaining(player) <= 4.01, "more than 4 s left: " .. listening.sleep:remaining(player))
+        tally.slept_from = os.time()
+    end, function() return not listening:is_active() end, 20 },
+
+    { "slept: the place saved at the chapter end, stopped, the volume back, no tick left", function()
+        local took = os.time() - tally.slept_from
+        assert(took >= 2 and took <= 9, "stopped after " .. took .. " s, not about 4")
+        local saved = saved_position()
+        assert(saved >= tally.chapter_end and saved <= tally.chapter_end + 3,
+            "saved " .. saved .. ", the chapter ends at " .. tally.chapter_end)
+        assert(not player.backend:is_running(), "the backend is still running")
+        assert(player.volume == tally.volume, "the volume was left at " .. tostring(player.volume))
+        assert(background_tasks() == 0, "a background tick outlived the timer")
+        assert(not listening.sleep:is_active())
+        assert(ReaderUI.instance, "the reader closed")
+        assert(not menu_entry(plugin_of(ReaderUI.instance), "Now playing").enabled_func())
+    end },
+
+    { "play again from the reader", function()
+        assert(player:play{ url = EPISODE.url, title = EPISODE.title, kind = "file" })
+        listening:started(EPISODE)
+        listening.now_playing:close()
+    end, function() return player:tick() == "playing" end, 20 },
+
+    { "playing again in the reader", function() assert_playing("reader, replayed") end },
 }
 
 if EXIT == "close" then
