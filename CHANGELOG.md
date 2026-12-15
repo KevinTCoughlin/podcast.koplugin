@@ -54,9 +54,20 @@
   with a byte order mark, UTF-16 or a Latin-1 declaration, and skips a feed
   already subscribed or listed twice, http and https alike. Export writes
   `podcasts.opml` into a chosen folder, asking before it replaces one.
+- Retention (Tools → Podcasts → Auto-delete downloads, and `kopod retention`
+  / `kopod clean`). Off by default. When on, each subscribed show keeps its
+  latest N downloads (by download time, so an old episode just downloaded is
+  not the first to go), and played episodes are deleted D days after they
+  were marked played. The episode playing is never deleted; a partly played
+  one goes only when it is the oldest download of a show over its cap; a
+  download in progress is not counted; unsubscribed shows are left alone; and
+  nothing outside the download folder is deleted, whatever the library file
+  says. Sweeps run after a download, after Refresh all, when the podcast list
+  opens and from "Clean up now", and need no network. Episode state now
+  records when an episode was marked played, and a download's title.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
-  parser and OPML (`just fuzz`, or `luajit tools/fuzz.lua`); a short slice runs
-  with the tests.
+  parser, OPML and retention (`just fuzz`, or `luajit tools/fuzz.lua`); a
+  short slice runs with the tests.
 
 ### Changed
 - `feed/xml.lua` no longer ends a tag at a `>` inside a quoted attribute value,

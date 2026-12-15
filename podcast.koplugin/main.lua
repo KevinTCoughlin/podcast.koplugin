@@ -19,6 +19,7 @@ local Detect = require("koaudio.detect")
 local Library = require("library")
 local NowPlaying = require("ui/nowplaying")
 local Player = require("koaudio.player")
+local Retention = require("retention")
 local Subscriptions = require("ui/subscriptions")
 
 local USER_AGENT =
@@ -53,6 +54,116 @@ function Podcasts:_subscriptions()
         -- Remembered so "Now playing" can reopen the right episode after the
         -- episode list has been closed.
         on_play = function(episode) self.playing_episode = episode end,
+        sweep = function() return self:_sweep() end,
+    }
+end
+
+--- Applies the retention settings (see retention.lua). Never touches the
+-- episode the player has open. Returns the sweep's result; tells the user
+-- when anything was deleted, unless `quiet`.
+function Podcasts:_sweep(quiet)
+    local playing, playing_path
+    if self.player and self.player.state ~= "stopped" then
+        playing = self.playing_episode
+        playing_path = self.player.item and self.player.item.url
+    end
+    local result = Retention.sweep(self.library, { playing = playing, playing_path = playing_path })
+    if result.changed then self.library:save() end
+    if #result.deleted > 0 and not quiet then
+        UIManager:show(InfoMessage:new{
+            text = string.format(_("Auto-deleted %d downloaded episodes (%.0f MB)."),
+                #result.deleted, result.bytes / 1048576),
+            timeout = 3,
+        })
+    end
+    return result
+end
+
+function Podcasts:_retention_menu()
+    local library = self.library
+    local function settings() return library:retention() end
+    local function spin(title, info, value, min, max, apply, extra_text, extra)
+        local SpinWidget = require("ui/widget/spinwidget")
+        UIManager:show(SpinWidget:new{
+            title_text = title,
+            info_text = info,
+            value = value,
+            value_min = min,
+            value_max = max,
+            default_value = nil,
+            ok_text = _("Set"),
+            callback = function(widget) apply(widget.value) end,
+            extra_text = extra_text,
+            extra_callback = extra,
+        })
+    end
+    return {
+        {
+            text = _("Auto-delete downloads"),
+            checked_func = function() return settings().enabled end,
+            callback = function()
+                library:set_retention{ enabled = not settings().enabled }
+                library:save()
+            end,
+        },
+        {
+            text_func = function()
+                local keep = settings().keep_latest
+                if keep == 0 then return _("Keep per show: no limit") end
+                return string.format(_("Keep per show: latest %d"), keep)
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu)
+                local keep = settings().keep_latest
+                spin(_("Downloads to keep per show"),
+                    _("Older downloads past this are deleted. 0 keeps them all."),
+                    keep > 0 and keep or Library.RETENTION_DEFAULTS.keep_latest, 0, 100,
+                    function(value)
+                        library:set_retention{ keep_latest = value }
+                        library:save()
+                        if touchmenu then touchmenu:updateItems() end
+                    end)
+            end,
+        },
+        {
+            text_func = function()
+                local days = settings().played_days
+                if not days then return _("Delete played: never") end
+                if days == 0 then return _("Delete played: right away") end
+                return string.format(_("Delete played: after %d days"), days)
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu)
+                local days = settings().played_days
+                spin(_("Delete played episodes after"),
+                    _("Days after an episode is marked played. 0 deletes it at the next clean-up."),
+                    days or Library.RETENTION_DEFAULTS.played_days, 0, 365,
+                    function(value)
+                        library:set_retention{ played_days = value }
+                        library:save()
+                        if touchmenu then touchmenu:updateItems() end
+                    end,
+                    _("Never"),
+                    function()
+                        library:set_retention{ played_days = false }
+                        library:save()
+                        if touchmenu then touchmenu:updateItems() end
+                    end)
+            end,
+        },
+        {
+            text = _("Clean up now"),
+            enabled_func = function() return settings().enabled end,
+            callback = function()
+                local result = self:_sweep(true)
+                UIManager:show(InfoMessage:new{
+                    text = #result.deleted == 0 and _("Nothing to delete.")
+                        or string.format(_("Deleted %d downloaded episodes (%.0f MB)."),
+                            #result.deleted, result.bytes / 1048576),
+                    timeout = 3,
+                })
+            end,
+        },
     }
 end
 
@@ -108,6 +219,10 @@ function Podcasts:addToMainMenu(menu_items)
                 text = _("Export OPML"),
                 separator = true,
                 callback = function() self:_subscriptions():export_opml() end,
+            },
+            {
+                text = _("Auto-delete downloads"),
+                sub_item_table_func = function() return self:_retention_menu() end,
             },
             {
                 text = _("Stop playback"),

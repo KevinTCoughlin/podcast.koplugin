@@ -45,6 +45,7 @@ function Episodes.new(opts)
         subscription = opts.subscription,
         get_player = opts.get_player,
         on_play = opts.on_play,
+        sweep = opts.sweep,
         fetch = Fetch.new(nil, { user_agent = opts.user_agent }),
         cache_dir = opts.cache_dir,
     }, Episodes)
@@ -250,6 +251,8 @@ function Episodes:_download(episode, feed)
                 text = string.format(_("Downloaded %.1f MB."), result.size / 1048576),
                 timeout = 3,
             })
+            -- A new download can put the show over its retention cap.
+            if self.sweep then self.sweep() end
             self:_refresh_list(feed, episode.guid)
         end)
     end)

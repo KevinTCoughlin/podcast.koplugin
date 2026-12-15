@@ -7,6 +7,11 @@ app or a hand-edited file wrote.
              the downloader rely on, and numbers are finite
   opml       OPML import: only http(s) feed URLs, clean titles, no duplicates,
              and export then import gives the same list back
+  retention  random libraries (corrupt values, paths outside the download
+             folder, shared files, a playing episode) through a sweep: nothing
+             outside the folder is removed, the playing episode survives, a
+             partly played one goes only as the oldest past the cap, and a
+             second sweep deletes nothing more
 
 Inputs are seed documents put through random mutations (splices of XML
 fragments, entities, quotes, stray brackets, byte order marks, invalid UTF-8,
@@ -23,6 +28,7 @@ exact command that replays it. A short fixed slice runs in `just test`
 local Library = require("library")
 local Opml = require("feed.opml")
 local Parser = require("feed.parser")
+local Retention = require("retention")
 local Xml = require("feed.xml")
 
 local bit = require("bit")
@@ -251,9 +257,154 @@ function targets.opml(r)
     check(Opml.import(library, result.feeds) == 0, "second import added feeds")
 end
 
+local DOWNLOADS = "/fuzz/podcasts"
+local NASTY_PATHS = {
+    "/fuzz/podcasts/../library.lua", "/fuzz/podcasts", "/fuzz/podcasts/", "/fuzz/podcastsX/a.mp3",
+    "/fuzz/podcasts/./a.mp3", "/fuzz/podcasts//a.mp3", "/etc/passwd", "relative.mp3", "",
+    "/fuzz/podcasts/sub/../../x", "/fuzz/podcasts/a\0b.mp3",
+}
+local ODD_VALUES = { 0 / 0, math.huge, -math.huge, -5, "12", "x", true, {}, 1e300 }
+
+function targets.retention(r)
+    local library = setmetatable({
+        download_dir = DOWNLOADS .. (r.chance(0.2) and "/" or ""),
+        data = { subscriptions = {}, episode_state = {}, episodes_by_feed = {} },
+    }, Library)
+    local now = 1800000000
+    local function odd_or(value) return r.chance(0.05) and r.pick(ODD_VALUES) or value end
+
+    local feeds = {}
+    local playing, playing_path
+    local shared_paths = {}
+    for feed_index = 1, r.int(1, 3) do
+        local url = "http://f" .. feed_index .. ".example/feed"
+        feeds[feed_index] = url
+        if r.chance(0.85) then library.data.subscriptions[#library.data.subscriptions + 1] = { url = url } end
+        local states = {}
+        library.data.episodes_by_feed[url] = states
+        for episode_index = 1, r.int(0, 12) do
+            local guid = "g" .. episode_index
+            local path
+            if r.chance(0.08) then
+                path = r.pick(NASTY_PATHS)
+            elseif r.chance(0.08) and #shared_paths > 0 then
+                path = r.pick(shared_paths)
+            elseif r.chance(0.9) then
+                path = DOWNLOADS .. "/" .. feed_index .. "-" .. episode_index .. ".mp3"
+                shared_paths[#shared_paths + 1] = path
+            end
+            local state = {
+                path = path,
+                size = odd_or(r.int(0, 100) * 1048576),
+                downloaded_at = odd_or(now - r.int(0, 60) * 86400 - r.int(0, 3)),
+                played = r.chance(0.4) or (r.chance(0.05) and "yes" or nil),
+                played_at = r.chance(0.8) and odd_or(now - r.int(0, 30) * 86400) or nil,
+                position = r.chance(0.3) and odd_or(r.int(0, 4000)) or nil,
+            }
+            states[guid] = state
+            if path and not playing and r.chance(0.08) then
+                playing = { feed_url = url, guid = guid }
+                if r.chance(0.5) then playing_path = path end
+            end
+        end
+    end
+    local settings = {
+        enabled = r.chance(0.9),
+        keep_latest = r.chance(0.1) and r.pick(ODD_VALUES) or r.int(0, 6),
+        played_days = r.chance(0.2) and false or r.int(0, 14),
+    }
+    library:set_retention(settings)
+
+    local before = {}
+    for url, states in pairs(library.data.episodes_by_feed) do
+        before[url] = {}
+        for guid, state in pairs(states) do before[url][guid] = { path = state.path } end
+    end
+
+    local removed = {}
+    local real_remove = os.remove
+    os.remove = function(path) removed[#removed + 1] = path return true end
+    local ok, err = pcall(function()
+        local opts = { now = now, playing = playing, playing_path = playing_path }
+        local result = Retention.sweep(library, opts)
+        local second = Retention.sweep(library, opts)
+        check(#second.deleted == 0, "a second sweep deleted more")
+        return result
+    end)
+    os.remove = real_remove
+    if not ok then error(err, 0) end
+
+    local dir = DOWNLOADS .. "/"
+    for _, path in ipairs(removed) do
+        check(type(path) == "string" and path:sub(1, #dir) == dir and not path:find("/%.%.?/")
+            and not path:find("//", #dir, true) and not path:find("%z"),
+            "removed a file outside the download folder: " .. tostring(path))
+    end
+
+    local subscribed = {}
+    for _, subscription in ipairs(library.data.subscriptions) do subscribed[subscription.url] = true end
+    local keep = library:retention().keep_latest
+    local grace = library:retention().played_days
+    for url, states in pairs(library.data.episodes_by_feed) do
+        local survivors = {}
+        for guid, state in pairs(states) do
+            local was = before[url][guid].path
+            if state.path then survivors[#survivors + 1] = { guid = guid, state = state } end
+            if was and not state.path then
+                check(settings.enabled, "deleted while retention was off")
+                check(subscribed[url], "deleted from an unsubscribed show")
+                check(not (playing and playing.feed_url == url and playing.guid == guid),
+                    "deleted the playing episode")
+                check(not (playing_path and was == playing_path), "deleted the file the player has open")
+                check(library:in_download_dir(was), "forgot a download outside the folder")
+                local played_at = tonumber(state.played_at)
+                if played_at and (played_at ~= played_at or played_at == math.huge
+                    or played_at == -math.huge) then played_at = nil end
+                local played_out = state.played == true and grace
+                    and ((not played_at and grace == 0)
+                        or (played_at and now - played_at >= grace * 86400))
+                if not played_out then
+                    check(keep > 0, "deleted with no rule that applies")
+                end
+            end
+        end
+        if subscribed[url] and settings.enabled and keep > 0 then
+            -- Past the cap, only the playing episode and partly played ones
+            -- with something older surviving may remain.
+            local inside = {}
+            for _, survivor in ipairs(survivors) do
+                if library:in_download_dir(survivor.state.path) then inside[#inside + 1] = survivor end
+            end
+            if #inside > keep then
+                for _, survivor in ipairs(inside) do
+                    local state = survivor.state
+                    local protected = (playing and playing.feed_url == url and playing.guid == survivor.guid)
+                        or (playing_path and state.path == playing_path)
+                        or (state.played ~= true and (tonumber(state.position) or 0) > 0)
+                    if not protected then
+                        -- An unprotected survivor must be among the newest `keep`.
+                        local newer_count = 0
+                        local time = tonumber(state.downloaded_at)
+                        if not time or time ~= time or time == math.huge or time == -math.huge then time = 0 end
+                        for _, other in ipairs(inside) do
+                            local other_time = tonumber(other.state.downloaded_at)
+                            if not other_time or other_time ~= other_time or other_time == math.huge
+                                or other_time == -math.huge then other_time = 0 end
+                            if other_time > time or (other_time == time and other.guid < survivor.guid) then
+                                newer_count = newer_count + 1
+                            end
+                        end
+                        check(newer_count < keep, "an unprotected download survived past the cap")
+                    end
+                end
+            end
+        end
+    end
+end
+
 Fuzz.targets = targets
 
-local TARGET_ORDER = { "xml", "feed", "opml" }
+local TARGET_ORDER = { "xml", "feed", "opml", "retention" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

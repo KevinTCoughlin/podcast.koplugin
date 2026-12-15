@@ -35,7 +35,9 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
 - [ ] Playback speed. Needs resampling in the backend, so it is a `koaudio`
       change, not a change here.
 - [ ] Sleep timer
-- [ ] Retention: auto-delete played episodes, cap per-show storage
+- [x] Retention: auto-delete played episodes, cap per-show storage. Off by
+      default; keep the latest N per show, delete played after D days; never
+      the playing episode, partly played only as the oldest past the cap
 - [ ] Auto-refresh on connect, with a per-show episode limit
 
 ## v0.4 — discovery

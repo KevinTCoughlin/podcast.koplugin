@@ -24,6 +24,7 @@ local specs = {
     "parser_spec",
     "opml_spec",
     "library_spec",
+    "retention_spec",
     "fetch_spec",
     "feedcache_spec",
     "mpv_control_spec",

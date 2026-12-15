@@ -277,6 +277,82 @@ UIManager:scheduleIn(1, function()
         UIManager:close(subscriptions.path_chooser)
     end)
 
+    step("Auto-delete menu sets retention through real SpinWidgets", function()
+        local Podcasts = require("main")
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        plugin.library = library
+        local menu_items = {}
+        plugin:addToMainMenu(menu_items)
+        local entry
+        for _, sub in ipairs(menu_items.podcasts.sub_item_table) do
+            if sub.text == require("gettext")("Auto-delete downloads") then entry = sub end
+        end
+        assert(entry and entry.sub_item_table_func, "no Auto-delete submenu")
+        local items = entry.sub_item_table_func()
+        assert(items[1].checked_func() == false, "retention is not off by default")
+        items[1].callback()
+        assert(library:retention().enabled, "the checkbox did not turn retention on")
+        for _, item in ipairs(items) do
+            if item.text_func then assert(type(item.text_func()) == "string") end
+            if item.enabled_func then item.enabled_func() end
+        end
+
+        -- The keep-latest item opens a SpinWidget; applying it stores the value.
+        local shown
+        local real_show = UIManager.show
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        local ok, err = pcall(function()
+            items[2].callback()
+            assert(shown and shown.value_max, "keep-latest did not open a SpinWidget")
+            shown.callback({ value = 2 })
+            UIManager:close(shown)
+            items[3].callback()
+            assert(shown.extra_callback, "the played item has no Never button")
+            shown.extra_callback()
+            UIManager:close(shown)
+        end)
+        UIManager.show = real_show
+        assert(ok, err)
+        assert(library:retention().keep_latest == 2, "keep_latest was not set")
+        assert(library:retention().played_days == nil, "Never did not keep played episodes")
+        assert(items[2].text_func():find("2"), "the menu does not show the new cap")
+    end)
+
+    step("a sweep deletes past the cap but never the playing episode", function()
+        local Podcasts = require("main")
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        plugin.library = library
+        os.execute("mkdir -p '" .. library.download_dir .. "'")
+        local made = {}
+        for number = 1, 4 do
+            local smoke = { guid = "retention-" .. number, feed_url = FEED_URL,
+                url = "http://example.org/r" .. number .. ".mp3", title = "R" .. number }
+            local path = library:episode_path(smoke)
+            local handle = assert(io.open(path, "wb"))
+            handle:write("x")
+            handle:close()
+            library:mark_downloaded(smoke, path, 1)
+            library:episode(smoke).downloaded_at = 1000 + number
+            made[number] = { episode = smoke, path = path }
+        end
+        -- The oldest is the one playing.
+        plugin.player = player
+        plugin.playing_episode = made[1].episode
+        player.item = { url = made[1].path }
+        player.state = "playing"
+        local result = plugin:_sweep()
+        assert(#result.deleted == 1, "expected one deletion, got " .. #result.deleted)
+        assert(result.deleted[1].guid == "retention-2", "deleted " .. result.deleted[1].guid)
+        assert(io.open(made[1].path, "rb"), "the playing episode's file was deleted")
+        assert(not io.open(made[2].path, "rb"), "the file past the cap is still there")
+        assert(Library.new{}:retention().keep_latest == 2, "settings were not saved")
+        library:set_retention{ enabled = false }
+        library:save()
+    end)
+
     step("plugin instantiates and registers a menu", function()
         local Podcasts = require("main")
         local registered
