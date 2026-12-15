@@ -436,6 +436,10 @@ function Podcasts:addToMainMenu(menu_items)
                 callback = function() self:_show_queue() end,
             },
             {
+                text = _("Search for a podcast"),
+                callback = function() self:_subscriptions():search() end,
+            },
+            {
                 text = _("Add a podcast"),
                 callback = function() self:_subscriptions():add() end,
             },

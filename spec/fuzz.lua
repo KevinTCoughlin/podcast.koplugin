@@ -30,6 +30,11 @@ app or a hand-edited file wrote.
              durations and chapter lists: positions are finite, inside the
              episode and never its very end, a snap lands on a chapter start
              near the tap, and chapter marks are sorted, inside and capped
+  search     podcast-directory answers (iTunes Search API JSON) mutated and
+             built at random with odd field types, and search terms of any
+             bytes: never raises, only clean http(s) feed URLs a subscription
+             accepts, one result per feed, clean bounded titles, whole
+             episode counts, and a search URL that carries the term intact
   autorefresh mutated feeds and corrupt saved state (seen markers, new-episode
              lists) through a refresh: lists stay within the per-show cap,
              hold only well-formed episodes of subscribed shows, never repeat
@@ -51,6 +56,7 @@ exact command that replays it. A short fixed slice runs in `just test`
 local AutoRefresh = require("autorefresh")
 local Builder = require("id3_builder")
 local Chapters = require("feed.chapters")
+local Directory = require("net.directory")
 local Id3 = require("feed.id3")
 local Library = require("library")
 local Queue = require("queue")
@@ -1071,10 +1077,118 @@ function targets.scrub(r)
     end
 end
 
+local SEARCH_SEEDS = {
+    [==[{"resultCount":3,"results":[{"wrapperType":"track","kind":"podcast","collectionId":290783428,
+"artistName":"NPR","collectionName":"Planet Money","trackName":"Planet Money",
+"feedUrl":"https://feeds.npr.org/510289/podcast.xml","artworkUrl100":"https://is1-ssl.mzstatic.com/a.jpg",
+"trackCount":300,"primaryGenreName":"Business","genres":["Business","Podcasts"]},
+{"wrapperType":"track","kind":"podcast","artistName":"Café 🎙","collectionName":"Two
+Show",
+"feedUrl":"http://example.org/two.rss","trackCount":12.5,"primaryGenreName":"News"},
+{"kind":"podcast","collectionName":"No feed"}]}]==],
+    '{"resultCount":0,"results":[]}',
+    '{"errorMessage":"Invalid value(s) for key(s): [mediaType]","queryParameters":{"media":"x"}}',
+}
+
+local SEARCH_VALUES = { 0 / 0, 1e300, -1, "x", true, false, {}, { "a" }, "", ("t"):rep(600), "­¬", "a b" }
+
+--- A JSON literal for a random value: what a buggy or hostile directory
+-- might put in any field.
+local function json_value(r, depth)
+    local choice = r.int(1, depth > 2 and 5 or 7)
+    if choice == 1 then return tostring(r.int(-5, 400)) end
+    -- "1e400" is out of range, which garbles the whole answer: kept rare, so
+    -- most generated answers are read and their results checked.
+    if choice == 2 then return r.chance(0.02) and "1e400" or r.pick({ "-0", "0.5", "1e300", "3.0" }) end
+    if choice == 3 then return r.pick({ "true", "false", "null" }) end
+    if choice <= 5 then
+        return '"' .. r.pick({ "https://a.example/f", "http://B.example/f#x", "feed://c.example/f",
+            "javascript:x", "https://a.example/a b", "https://u@h.example/f", "Show \\u00e9",
+            "\\ud800", "\\n\\t", "x", "", ("w "):rep(150), "https://a.example/f?x=1&y=2" }) .. '"'
+    end
+    if choice == 6 then return "[" .. json_value(r, depth + 1) .. "," .. json_value(r, depth + 1) .. "]" end
+    return '{"feedUrl":' .. json_value(r, depth + 1) .. "}"
+end
+
+function targets.search(r)
+    local body
+    if r.chance(0.5) then
+        body = mutate(r, r.pick(SEARCH_SEEDS), true)
+    else
+        local items = {}
+        for index = 1, r.int(0, 70) do
+            local fields = {}
+            for _, name in ipairs({ "collectionName", "trackName", "artistName", "feedUrl", "trackCount",
+                "primaryGenreName", "kind" }) do
+                if r.chance(0.7) then
+                    local value
+                    if name == "feedUrl" and r.chance(0.6) then
+                        value = '"https://h' .. r.int(1, 8) .. '.example/f' .. r.int(1, 3) .. '"'
+                    elseif (name == "collectionName" or name == "trackName") and r.chance(0.6) then
+                        value = '"Show ' .. index .. '"'
+                    else
+                        value = json_value(r, 1)
+                    end
+                    fields[#fields + 1] = '"' .. name .. '":' .. value
+                end
+            end
+            items[index] = r.chance(0.95) and ("{" .. table.concat(fields, ",") .. "}") or json_value(r, 1)
+        end
+        body = '{"resultCount":' .. #items .. ',"results":[' .. table.concat(items, ",") .. "]}"
+        if r.chance(0.3) then body = mutate(r, body, true) end
+    end
+
+    local fetch = { get = function() return body, nil, 200, {} end }
+    local results, err, kind = Directory.search(fetch, r.pick({ "planet money", "x" }))
+    if not results then
+        check(kind == "garbled" and type(err) == "string", "an odd failure: " .. tostring(kind))
+    else
+        check(#results <= Directory.MAX_RESULTS, "too many results")
+        local keys = {}
+        for _, found in ipairs(results) do
+            check(type(found.url) == "string" and found.url:match("^https?://[^/?#@%s]+") ~= nil,
+                "not a clean http(s) feed: " .. tostring(found.url))
+            check(not found.url:find("[%c%s]"), "whitespace or control in a feed URL")
+            check(Opml.normalize_url(found.url) == found.url, "a URL subscribing would change")
+            local key = Opml.feed_key(found.url)
+            check(not keys[key], "one feed listed twice: " .. found.url)
+            keys[key] = true
+            for field, limit in pairs({ title = Directory.MAX_TITLE_BYTES, author = Directory.MAX_AUTHOR_BYTES,
+                genre = Directory.MAX_GENRE_BYTES }) do
+                local text = found[field]
+                check(field ~= "title" or text ~= nil, "a result without a title")
+                if text ~= nil then
+                    check(type(text) == "string" and text ~= "" and #text <= limit, "bad " .. field)
+                    check(not text:find("%c") and not text:find("  ", 1, true), field .. " not cleaned")
+                    check(Xml.valid_utf8(text) == text, "invalid UTF-8 in " .. field)
+                end
+            end
+            check(found.episodes == nil or (finite(found.episodes) and found.episodes >= 0
+                and found.episodes % 1 == 0), "episodes: " .. tostring(found.episodes))
+        end
+    end
+
+    -- Any term makes a URL with nothing a shell or a request line would
+    -- choke on, and the term survives the encoding.
+    local raw = mutate(r, r.pick({ "planet money", "Caf959 & co", "a+b/c?d=e#f", "  	" }), true)
+    if r.chance(0.1) then raw = r.pick(SEARCH_VALUES) end
+    local url = Directory.url(raw)
+    local term = Directory.term(raw)
+    check((url == nil) == (term == nil), "a URL without a term, or a term without a URL")
+    if url then
+        check(url:sub(1, #Directory.ENDPOINT) == Directory.ENDPOINT, "not the directory")
+        check(not url:find("[^%w%-%._~%%&=+?:/]"), "an unencoded character in " .. url)
+        local encoded = url:match("&term=([^&]*)")
+        local decoded = encoded:gsub("+", " "):gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
+        check(decoded == term, "the term did not survive encoding")
+        check(#term <= Directory.MAX_TERM_BYTES and Xml.valid_utf8(term) == term, "a term out of bounds")
+    end
+end
+
 Fuzz.targets = targets
 
 local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
-    "scrub" }
+    "scrub", "search" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

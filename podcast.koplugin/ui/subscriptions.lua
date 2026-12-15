@@ -25,6 +25,7 @@ local Fetch = require("net.fetch")
 local Library = require("library")
 local Opml = require("feed.opml")
 local Parser = require("feed.parser")
+local Search = require("ui/search")
 
 local Subscriptions = {}
 Subscriptions.__index = Subscriptions
@@ -169,7 +170,7 @@ function Subscriptions:add()
     local dialog
     dialog = InputDialog:new{
         title = _("Add a podcast"),
-        input_hint = _("Feed URL"),
+        input_hint = _("Feed URL, or a show's name to search for"),
         buttons = {{
             {
                 text = _("Cancel"),
@@ -184,19 +185,39 @@ function Subscriptions:add()
                     UIManager:close(dialog)
                     if not url or url == "" then return end
                     url = url:gsub("^%s+", ""):gsub("%s+$", "")
-                    -- A bare host is the commonest paste mistake, and the
-                    -- fetch failure it produces is not self-explanatory.
-                    if not url:match("^https?://") then
+                    if url:match("^https?://") then
+                        self:_subscribe(url)
+                    elseif url:match("^[%w.-]+%.%a%a+/") or url:match("^[%w-]+%.[%w.-]*%a%a$") then
+                        -- A bare host is the commonest paste mistake, and the
+                        -- fetch failure it produces is not self-explanatory.
                         show_error(_("A feed URL has to start with http:// or https://"))
-                        return
+                    else
+                        -- Not a URL at all: a show's name.
+                        self:search(url)
                     end
-                    self:_subscribe(url)
                 end,
             },
         }},
     }
     UIManager:show(dialog)
     dialog:onShowKeyboard()
+end
+
+--- Searches the podcast directory for `text` (see ui/search.lua), or asks
+-- what to search for when there is no `text`. Subscribing from the results
+-- goes through `_subscribe`, as a pasted URL does.
+function Subscriptions:search(text)
+    self.searcher = Search.new{
+        library = self.library,
+        user_agent = self.user_agent,
+        subscribe = function(url) self:_subscribe(url) end,
+    }
+    if text then
+        self.searcher:run(text)
+    else
+        self.searcher:ask()
+    end
+    return self.searcher
 end
 
 function Subscriptions:_subscribe(url)
