@@ -38,6 +38,8 @@ function Source.new(opts)
     return setmetatable({
         account = account,
         http = opts.http,
+        -- An HTTP object to use as is (specs).
+        http_instance = opts.http_instance,
         user_agent = opts.user_agent,
         now = opts.now,
     }, Source)
@@ -54,7 +56,8 @@ function Source._reset_shared() shared = nil end
 
 --- A client on this source's account (in this process).
 function Source:client()
-    return Client.new{ account = self.account, http = self.http, user_agent = self.user_agent, now = self.now }
+    return Client.new{ account = self.account, http = self.http, http_instance = self.http_instance,
+        user_agent = self.user_agent, now = self.now }
 end
 
 --- Saves the account when a client changed it (a refresh rotates the tokens).

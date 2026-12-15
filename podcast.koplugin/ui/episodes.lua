@@ -66,6 +66,9 @@ function Episodes.new(opts)
         extra_items = opts.extra_items,
         -- Where the episodes come from when it is not a feed (abs/source.lua).
         source = opts.source,
+        -- function(episode, go): runs before Play and calls go() to play
+        -- (ui/abs.lua reads the server's place there).
+        before_play = opts.before_play,
     }, Episodes)
 end
 
@@ -353,7 +356,10 @@ function Episodes:_stop_watching()
     end
 end
 
-function Episodes:_play(episode, resume)
+function Episodes:_play(episode, resume, checked)
+    if self.before_play and not checked then
+        return self.before_play(episode, function() self:_play(episode, resume, true) end)
+    end
     local player = self.get_player()
     if not player:is_usable() then
         UIManager:show(InfoMessage:new{
@@ -499,7 +505,9 @@ function Episodes:_show_actions(episode, feed)
                     or _("Play"),
                 callback = function()
                     close()
-                    self:_play(episode, position > 0)
+                    -- From the place, read at play time: before_play may
+                    -- have brought a newer one from elsewhere.
+                    self:_play(episode, true)
                 end,
             },
         },

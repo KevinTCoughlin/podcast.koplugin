@@ -199,6 +199,32 @@
   skipped: podcasts only for now. `abs` fuzz target; `abs_spec` against a
   mock server; emulator steps behind `PODCAST_SMOKE_ABS_URL`, with a check
   that the tokens are in no other file and the password in none.
+- Audiobookshelf listening progress, both ways (`abs/progress.lua`,
+  `abs/sync.lua`). Opening a show reads the server's places for its episodes
+  with the episodes, and Play reads the episode's once more first (tap to
+  skip); a newer place there is taken. The place here goes to
+  `PATCH /api/me/progress/<item>/<episode>` on a pause, a stop and when the
+  sleep timer stops playback (`listening.lua`'s new `on_sync`), on
+  connecting, and at most once a minute in between while it plays; Mark
+  played and unplayed go too (an unplayed episode is unfinished on the
+  server first, since that resets the server's place). Every change is
+  queued in the library file (`abs_progress`, one entry per episode, the
+  latest winning, at most 500), so places saved offline go at the next
+  connection; an entry leaves the queue once the server has it or has said
+  it never will (404, 403, 400), and stays on a network or server error or a
+  lost sign-in. Sending runs in a background subprocess, one at a time; a
+  place noted while one runs stays for the next. The newer `lastUpdate`
+  wins, compared against when the place changed here only when both sides
+  moved since they last agreed (each episode keeps the server's
+  `lastUpdate` from then), so a reader with a wrong clock keeps a place it
+  just saved. The episode playing never jumps to the server's place. The
+  Audiobookshelf menu has **Send listening progress now (N waiting)**, and
+  `kopod abs` has `progress`, `played`, `unplayed` and `sync`; `play` and
+  `resume` read the server's place first and send at the end.
+  `Library:set_position` and `set_played` call `library.on_progress`.
+  `abs_progress_spec` against a mock server that keeps progress as
+  Audiobookshelf does; `abs_progress` fuzz target; emulator steps for the
+  offline queue, the background send, and the pull on opening and on Play.
 - `Fetch:download` takes `opts.headers`, kept off curl's command line, with
   redirects off when there are any.
 - `koaudio` (changed here first; see "Not yet"): `item.headers` on the mpv
@@ -324,5 +350,4 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
   shoutkit.koplugin before the next `just vendor-koaudio`: the mpv
   backend's `item.headers` (with `Util.write_private`), and the
   `Util.runtime_dir` fix.
-- Audiobookshelf: listening progress is not synced yet, and audiobook
-  libraries are not browsed.
+- Audiobookshelf: audiobook libraries are not browsed; podcasts only.

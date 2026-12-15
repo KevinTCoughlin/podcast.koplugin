@@ -233,6 +233,21 @@ header from a private file it reads at start-up, deleted as soon as it has
 the CLI's curl reads its request from a private config file. Streaming
 needs a backend that can send a header (mpv today); elsewhere, download.
 
+**Listening progress** is shared with the server both ways, so a show
+picked up in the Audiobookshelf app or web player carries on here, and the
+other way round. Opening a show reads the server's places for its episodes,
+and Play reads the episode's again just before it starts (tap to skip);
+where the server's place is newer, it is taken. The place here goes to the
+server on a pause, a stop and when the sleep timer stops playback, and
+about once a minute while an episode plays; Mark played and Mark unplayed
+go too. Offline, the places wait in the library file and go at the next
+connection (or by hand: **Send listening progress now**, which says how
+many wait). "Newer" is the server's `lastUpdate` against when the place
+changed here; the two clocks are only compared when both places moved since
+they last agreed, so a reader whose clock is off does not lose a place it
+just saved. As everywhere in this plugin, the last minute of an episode
+counts as played, where Audiobookshelf counts the last 10 seconds.
+
 ```console
 $ bin/kopod abs login http://192.168.1.10:13378 --user kevin
 warning: plain http: the password and token cross the network unencrypted
@@ -245,6 +260,8 @@ Podcasts
 $ bin/kopod abs episodes 1 --limit 1
 $ bin/kopod abs download 1 1
 $ bin/kopod abs play 1 2 --seconds 20
+$ bin/kopod abs progress 1          # places here and on the server
+$ bin/kopod abs sync                # send what waits
 ```
 
 ```console
@@ -293,6 +310,8 @@ podcast.koplugin/
     account.lua      server address, tokens (never the password), 0600 file
     http.lua         JSON requests that keep the token off command lines
     source.lua       the sign-in for streams and queued downloads
+    progress.lua     listening progress: whose place wins, the queue to send
+    sync.lua         when the queue goes: pause, stop, sleep, connect, a minute
   ui/abs.lua         connect, sign in, browse libraries and shows
   library.lua        subscriptions + per-episode state, as a Lua literal
   retention.lua      auto-delete: keep the latest N, delete played after D days
@@ -342,7 +361,7 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 467 unit tests, dependency-free runner
+just test              # 497 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
 just emulator-smoke    # real KOReader: widget checks, then file manager <-> book switches
@@ -368,6 +387,8 @@ a sleep timer counts only time played and fires exactly when it runs out or
 at a chapter start or the episode's end, and its fade never goes above where it began,
 Audiobookshelf replies give only plain ids, clean titles and episode URLs on the
 server's API, and a server address is http only on the local network,
+a saved queue of places to send reads back well formed, capped and in order
+through any run of saves, pulls and flush results,
 no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.
 
@@ -396,7 +417,10 @@ local file; the smoke test never needs a real feed.
 against a real Audiobookshelf whose podcast library holds a show of at least
 two episodes: the connect dialogs (public http refused, local http warned
 about, the password field masked), browsing, a download through the queue
-and, with mpv, a stream whose token is checked to be off mpv's command line,
+listening progress (a place saved offline waits in the queue and goes
+in a background subprocess on connecting; a place moved on the server is
+taken when the show opens, and again by Play, which resumes there) and,
+with mpv, a stream whose token is checked to be off mpv's command line,
 out of its log and out of `ps`. After that run the harness greps the data
 directory, KOReader's log and its crash log: the tokens must be in
 `podcast-abs.lua` and nowhere else, and the password nowhere at all. A
