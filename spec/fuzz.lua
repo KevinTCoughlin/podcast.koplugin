@@ -54,6 +54,15 @@ app or a hand-edited file wrote.
              bytes: never raises, only clean http(s) feed URLs a subscription
              accepts, one result per feed, clean bounded titles, whole
              episode counts, and a search URL that carries the term intact
+  abs        Audiobookshelf API replies (sign-in, libraries, shows, a show's
+             episodes) mutated and built at random with odd field types,
+             typed server addresses, and corrupt account files: never
+             raises; ids are plain, titles clean and bounded, numbers whole
+             and finite, every episode URL is on the server's API (so the
+             token may go with it) and its download URL beside it, episodes
+             are newest first and listed once, tokens are well formed or
+             absent, an address normalizes to itself and is http only on
+             the local network
   autorefresh mutated feeds and corrupt saved state (seen markers, new-episode
              lists) through a refresh: lists stay within the per-show cap,
              hold only well-formed episodes of subscribed shows, never repeat
@@ -72,6 +81,9 @@ exact command that replays it. A short fixed slice runs in `just test`
     luajit tools/fuzz.lua [iterations] [seed] [target]
 ]]
 
+local AbsAccount = require("abs.account")
+local AbsClient = require("abs.client")
+local AbsJson = require("abs.json")
 local AutoRefresh = require("autorefresh")
 local Builder = require("id3_builder")
 local Chapters = require("feed.chapters")
@@ -1384,6 +1396,213 @@ function targets.search(r)
     end
 end
 
+local ABS_SERVER = "https://abs.example.com/abs"
+local ABS_SEEDS = {
+    [==[{"user":{"id":"u1","username":"kevin","accessToken":"eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjIwMDAwMDAwMDB9.c2ln",
+"refreshToken":"eyJhbGciOiJIUzI1NiJ9.eyJ0eXBlIjoicmVmcmVzaCJ9.c2ln","token":"old.token.here","mediaProgress":[]},
+"serverSettings":{"version":"2.39.0"}}]==],
+    [==[{"libraries":[{"id":"lib-1","name":"Podcasts","mediaType":"podcast","folders":[{"id":"f1","fullPath":"/podcasts"}]},
+{"id":"lib-2","name":"Books","mediaType":"book"}]}]==],
+    [==[{"results":[{"id":"li-1","mediaType":"podcast","media":{"numEpisodes":3,"metadata":{"title":"Kopod Test Tones",
+"author":"podcast.koplugin","feedUrl":"http://feedhost.test/feed.xml"}}}],"total":1,"limit":100,"page":0}]==],
+    [==[{"id":"li-1","mediaType":"podcast","media":{"metadata":{"title":"Tones","author":"A"},"episodes":[
+{"id":"ep-1","title":"Tone one","pubDate":"Mon, 07 Dec 2026 10:00:00 GMT","publishedAt":1796637600000,
+"description":"<p>First <b>tone</b>.</p>","duration":50.07,"size":200882,
+"audioFile":{"ino":"91478628","duration":50.074603,"metadata":{"size":200882},"mimeType":"audio/mpeg"},
+"audioTrack":{"contentUrl":"/api/items/li-1/file/91478628"}},
+{"id":"ep-2","title":"Tone two","publishedAt":1796724000000,"audioFile":{"ino":91478632,"duration":60}}]}}]==],
+}
+
+local ABS_ADDRESSES = { "https://abs.example.com", "abs.example.com/abs/", "http://192.168.1.10:13378",
+    "nas:13378", "http://[::1]:80", "http://100.64.0.1", "HTTPS://ABS.Example.COM:443/x", "http://abs.example.com" }
+
+--- A JSON literal for any field of an Audiobookshelf reply.
+local function abs_value(r, depth)
+    local choice = r.int(1, depth > 2 and 6 or 8)
+    if choice == 1 then return tostring(r.int(-5, 400)) end
+    if choice == 2 then return r.pick({ "-0", "0.5", "1e300", "3.0", "1796637600000", "-1796637600000", "1e15" }) end
+    if choice == 3 then return r.pick({ "true", "false", "null" }) end
+    if choice <= 6 then
+        return '"' .. r.pick({ "li-1", "ep-1", "../x", "a/b", "x y", "", ("i"):rep(120), "podcast", "book",
+            "91478628", "Show \\u00e9", "\\ud800", "\\n\\t", "<b>x</b>", ("w "):rep(200),
+            "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.c2ln", "Mon, 07 Dec 2026 10:00:00 GMT", "a\\u0000b" }) .. '"'
+    end
+    if choice == 7 then return "[" .. abs_value(r, depth + 1) .. "," .. abs_value(r, depth + 1) .. "]" end
+    return '{"id":' .. abs_value(r, depth + 1) .. ',"ino":' .. abs_value(r, depth + 1) .. "}"
+end
+
+local function abs_object(r, fields, special)
+    local parts = {}
+    for _, name in ipairs(fields) do
+        if r.chance(0.8) then
+            local value = special and special(name) or nil
+            if not value or r.chance(0.2) then value = abs_value(r, 1) end
+            parts[#parts + 1] = '"' .. name .. '":' .. value
+        end
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function abs_reply(r)
+    local kind = r.int(1, 4)
+    if r.chance(0.4) then return kind, mutate(r, ABS_SEEDS[kind], true) end
+    if kind == 1 then
+        local user = abs_object(r, { "id", "username", "accessToken", "refreshToken", "token" }, function(name)
+            if name:find("[Tt]oken") then return '"eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjIwMDAwMDAwMDB9.s' .. r.int(1, 9) .. '"' end
+        end)
+        return kind, '{"user":' .. user .. ',"serverSettings":{"version":' .. abs_value(r, 1) .. "}}"
+    elseif kind == 2 then
+        local list = {}
+        for index = 1, r.int(0, 8) do
+            list[index] = abs_object(r, { "id", "name", "mediaType" }, function(name)
+                if name == "id" then return '"lib-' .. r.int(1, 4) .. '"' end
+                if name == "mediaType" then return r.pick({ '"podcast"', '"book"' }) end
+            end)
+        end
+        return kind, '{"libraries":[' .. table.concat(list, ",") .. "]}"
+    elseif kind == 3 then
+        local list = {}
+        for index = 1, r.int(0, 30) do
+            local media = '{"numEpisodes":' .. abs_value(r, 1) .. ',"metadata":' ..
+                abs_object(r, { "title", "author" }) .. "}"
+            list[index] = '{"id":"li-' .. r.int(1, 40) .. '","mediaType":' ..
+                (r.chance(0.8) and '"podcast"' or abs_value(r, 1)) .. ',"media":' .. media .. "}"
+        end
+        return kind, '{"results":[' .. table.concat(list, ",") .. '],"total":' .. abs_value(r, 1) .. "}"
+    end
+    local episodes = {}
+    for index = 1, r.int(0, 40) do
+        local audio = abs_object(r, { "ino", "duration", "metadata" }, function(name)
+            if name == "ino" then return r.chance(0.5) and ('"' .. r.int(1, 99) .. '"') or tostring(r.int(1, 99)) end
+            if name == "duration" then return tostring(r.int(1, 9000)) end
+            if name == "metadata" then return '{"size":' .. abs_value(r, 1) .. "}" end
+        end)
+        episodes[index] = abs_object(r, { "id", "title", "publishedAt", "pubDate", "description", "duration",
+            "size", "audioFile" }, function(name)
+            if name == "id" then return '"ep-' .. r.int(1, 30) .. '"' end
+            if name == "publishedAt" then return tostring(r.int(0, 2000000000) * 1000) end
+            if name == "audioFile" then return audio end
+        end)
+    end
+    return kind, '{"id":' .. (r.chance(0.9) and '"li-1"' or abs_value(r, 1)) .. ',"mediaType":"podcast","media":' ..
+        '{"metadata":' .. abs_object(r, { "title", "author" }) .. ',"episodes":[' .. table.concat(episodes, ",") .. "]}}"
+end
+
+local function clean_text(text, limit, what)
+    check(type(text) == "string" and text ~= "" and #text <= limit, "bad " .. what .. ": " .. tostring(text))
+    check(not text:find("%c"), what .. " has a control character")
+    check(Xml.valid_utf8(text) == text, "invalid UTF-8 in " .. what)
+end
+
+function targets.abs(r)
+    local kind, body = abs_reply(r)
+    local data = AbsJson.decode(body)
+    if kind == 1 then
+        local tokens = AbsClient.parse_login(data)
+        if tokens then
+            check(AbsAccount.valid_token(tokens.access_token), "a sign-in without a usable token")
+            check(tokens.refresh_token == nil or AbsAccount.valid_token(tokens.refresh_token), "a bad refresh token")
+            check(not (tokens.legacy and tokens.refresh_token), "a legacy token with a refresh token")
+            check(tokens.user_id == nil or AbsClient.valid_id(tokens.user_id), "a bad user id")
+            local expiry = AbsAccount.token_expiry(tokens.access_token)
+            check(expiry == nil or finite(expiry), "expiry " .. tostring(expiry))
+        end
+    elseif kind == 2 then
+        local libraries = AbsClient.parse_libraries(data)
+        if libraries then
+            local seen = {}
+            for _, library in ipairs(libraries.podcasts) do
+                check(AbsClient.valid_id(library.id) and not seen[library.id], "a bad or repeated library id")
+                seen[library.id] = true
+                clean_text(library.name, AbsClient.MAX_TITLE_BYTES, "library name")
+            end
+            check(libraries.other >= 0 and libraries.other % 1 == 0, "other " .. tostring(libraries.other))
+        end
+    elseif kind == 3 then
+        local parsed = AbsClient.parse_shows(data)
+        if parsed then
+            check(finite(parsed.total) and parsed.total >= 0 and parsed.total % 1 == 0, "total " .. tostring(parsed.total))
+            for _, show in ipairs(parsed.shows) do
+                check(AbsClient.valid_id(show.id), "a bad show id")
+                clean_text(show.title, AbsClient.MAX_TITLE_BYTES, "show title")
+                if show.author then clean_text(show.author, 200, "author") end
+                check(show.episodes == nil or (finite(show.episodes) and show.episodes >= 0
+                    and show.episodes % 1 == 0), "episodes " .. tostring(show.episodes))
+            end
+        end
+    else
+        local show = AbsClient.parse_item(data, ABS_SERVER)
+        if show then
+            local account = AbsAccount.new{ path = "/nonexistent/abs-fuzz" }
+            account:set_server(ABS_SERVER)
+            account:set_tokens{ access_token = "eyJhbGciOiJIUzI1NiJ9.e30.c2ln", legacy = true }
+            local client = AbsClient.new{ account = account, http_instance = {} }
+            check(AbsClient.valid_id(show.id), "a bad show id")
+            check(#show.episodes <= AbsClient.MAX_EPISODES, "too many episodes")
+            local guids, previous = {}, math.huge
+            for _, episode in ipairs(show.episodes) do
+                check(AbsClient.valid_id(episode.guid) and not guids[episode.guid], "a bad or repeated episode id")
+                guids[episode.guid] = true
+                check(episode.feed_url == "abs:" .. show.id, "feed_url " .. tostring(episode.feed_url))
+                check(AbsClient.item_of(episode.feed_url) == show.id, "the show does not read back")
+                local prefix = ABS_SERVER .. "/api/items/" .. show.id .. "/file/"
+                check(episode.url:sub(1, #prefix) == prefix and episode.url:sub(#prefix + 1):match("^[%w%-_]+$"),
+                    "a stream URL off the API: " .. episode.url)
+                check(episode.download_url == episode.url .. "/download", "the download URL")
+                check(client:owns(episode.url) and client:owns(episode.download_url), "the token could not go with it")
+                check(Library.slim_episode(episode) ~= nil, "the queue would refuse it")
+                clean_text(episode.title, AbsClient.MAX_TITLE_BYTES, "episode title")
+                for _, field in ipairs({ "duration", "size", "published" }) do
+                    local value = episode[field]
+                    check(value == nil or (finite(value) and value >= 0 and value % 1 == 0), field .. " " .. tostring(value))
+                end
+                if episode.description then
+                    check(#episode.description <= AbsClient.MAX_NOTES_BYTES * 2, "notes too long")
+                    check(Xml.valid_utf8(episode.description) == episode.description, "notes not UTF-8")
+                end
+                local published = episode.published or 0
+                check(published <= previous, "not newest first")
+                previous = published
+            end
+        end
+    end
+
+    -- A typed address: nil, or a URL that normalizes to itself, http only on
+    -- the local network, and nothing a header or a shell could trip on.
+    local typed = mutate(r, r.pick(ABS_ADDRESSES), true)
+    local url, why, insecure = AbsAccount.normalize_server(typed)
+    if url then
+        check(not url:find("[%c%s'\"\\]"), "a character that should not be in " .. url)
+        check(AbsAccount.normalize_server(url) == url, "not idempotent: " .. url)
+        local scheme, host = url:match("^(https?)://([^/:]+)")
+        if not host then scheme, host = url:match("^(https?)://(%[[^%]]+%])") end
+        check(scheme ~= nil, "no scheme: " .. url)
+        check((scheme == "http") == (insecure == true), "insecure flag wrong for " .. url)
+        check(scheme == "https" or AbsAccount.is_lan_host(host), "plain http off the local network: " .. url)
+    else
+        check(why == "empty" or why == "invalid" or why == "insecure", "an odd refusal: " .. tostring(why))
+    end
+
+    -- A corrupt account file reads as an account, or as none.
+    local text = "return " .. mutate(r, '{ server = "https://abs.example.com", access_token = ' ..
+        '"eyJhbGciOiJIUzI1NiJ9.e30.c2ln", refresh_token = "r123456789", username = "kevin", legacy = false }', true)
+    local path = os.getenv("TMPDIR") or "/tmp"
+    path = path .. "/kopod-abs-fuzz-" .. tostring(os.time()) .. ".lua"
+    local handle = io.open(path, "wb")
+    if handle then
+        handle:write(text)
+        handle:close()
+        local account = AbsAccount.new{ path = path }
+        os.remove(path)
+        for key, value in pairs(account.data) do
+            check(type(key) == "string" and type(value) ~= "table" and type(value) ~= "function", "a bad field " .. tostring(key))
+        end
+        check(account.data.access_token == nil or AbsAccount.valid_token(account.data.access_token), "a bad token kept")
+        check(account.data.server == nil or AbsAccount.normalize_server(account.data.server) == account.data.server,
+            "a bad server kept")
+    end
+end
+
 local SLEEP_DURATIONS = { 0, -1, 0 / 0, math.huge, "30", {}, true, 1e9, 0.01, 1 }
 local SLEEP_POSITIONS = { "x", "", "nan", "-5", "inf", "1e400", false }
 
@@ -1532,7 +1751,7 @@ end
 Fuzz.targets = targets
 
 local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
-    "scrub", "speed", "sleep", "search" }
+    "scrub", "speed", "sleep", "search", "abs" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

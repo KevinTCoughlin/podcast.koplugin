@@ -1372,6 +1372,198 @@ UIManager:scheduleIn(1, function()
         logger.warn("SMOKE SKIP: mpv playback speed (set PODCAST_SMOKE_MPV_URL)")
     end
 
+
+    -- PODCAST_SMOKE_ABS_URL=http://127.0.0.1:… (a throwaway Audiobookshelf
+    -- with one podcast library holding a show of at least two episodes),
+    -- PODCAST_SMOKE_ABS_USER and PODCAST_SMOKE_ABS_PASSWORD_FILE (a file
+    -- holding the password) drive the real connect dialogs, browsing, a
+    -- download through the queue and, where mpv is installed, a stream.
+    -- Unset, as in CI, this is skipped: CI stays offline.
+    local ABS_URL = os.getenv("PODCAST_SMOKE_ABS_URL")
+    if ABS_URL and ABS_URL ~= "" then
+        local abs = {}
+        local function read_file(path)
+            local handle = path and io.open(path, "rb")
+            if not handle then return nil end
+            local text = handle:read("*a")
+            handle:close()
+            return text
+        end
+        local function file_mode(path)
+            local pipe = io.popen("stat -c %a '" .. path .. "' 2>/dev/null")
+            local mode = pipe and pipe:read("*a"):gsub("%s", "") or ""
+            if pipe then pipe:close() end
+            return mode
+        end
+        abs.user = os.getenv("PODCAST_SMOKE_ABS_USER") or "root"
+        abs.password = (read_file(os.getenv("PODCAST_SMOKE_ABS_PASSWORD_FILE")) or ""):gsub("[\r\n]+$", "")
+
+        local function restore()
+            local NetworkMgr = require("ui/network/manager")
+            if abs.run_when_online then NetworkMgr.runWhenOnline = abs.run_when_online end
+            if abs.is_connected then NetworkMgr.isConnected = abs.is_connected end
+            abs.run_when_online, abs.is_connected = nil, nil
+            if abs.player then pcall(abs.player.stop, abs.player) end
+        end
+        cleanups[#cleanups + 1] = restore
+
+        -- After the downloads above: the queue runs one run at a time.
+        step_when("Audiobookshelf: connect refuses public http, warns about local http, and signs in", function()
+            return dl.view and dl.view.menu == nil and not require("queue").is_running()
+        end, function()
+            assert(abs.password ~= "", "PODCAST_SMOKE_ABS_PASSWORD_FILE is empty or unreadable")
+            local DataStorage = require("datastorage")
+            local NetworkMgr = require("ui/network/manager")
+            local AbsSource = require("abs.source")
+            local AbsView = require("ui/abs")
+            abs.run_when_online, abs.is_connected = NetworkMgr.runWhenOnline, NetworkMgr.isConnected
+            NetworkMgr.runWhenOnline = function(_self, callback) callback() end
+            NetworkMgr.isConnected = function() return true end
+            abs.library = Library.new{
+                path = DataStorage:getSettingsDir() .. "/podcast-abs-smoke.lua",
+                download_dir = DataStorage:getDataDir() .. "/podcasts-abs-smoke",
+            }
+            local Podcasts = require("main")
+            local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+            plugin.library = abs.library
+            abs.source = AbsSource.shared()
+            assert(plugin.abs == abs.source, "the plugin has a sign-in of its own")
+            assert(abs.source.account.path == DataStorage:getSettingsDir() .. "/podcast-abs.lua",
+                "the account file is at " .. tostring(abs.source.account.path))
+            abs.view = AbsView.new{
+                library = abs.library, source = abs.source, user_agent = "podcast.koplugin-smoke/0.1",
+                get_player = function() return abs.player end,
+                started = function(episode) abs.started = episode end,
+                start_queue = function() return plugin:_start_queue() end,
+            }
+            -- The menu offers to connect, and nothing else yet.
+            local items = abs.view:menu_items()
+            assert(items[1].text_func() == require("gettext")("Connect to a server"), items[1].text_func())
+
+            local shown
+            local real_show = UIManager.show
+            UIManager.show = function(manager, widget, ...)
+                shown = widget
+                return real_show(manager, widget, ...)
+            end
+            local ok, err = pcall(function()
+                abs.view:connect()
+                shown:setInputText("http://abs.example.com")
+                shown.buttons[1][2].callback()
+                assert(shown.text and shown.text:find("only allowed", 1, true), "public http was not refused")
+                UIManager:close(shown)
+                abs.view:connect()
+                shown:setInputText(ABS_URL)
+                shown.buttons[1][2].callback()
+                assert(shown.ok_callback and shown.text:find("plain HTTP", 1, true), "no warning about http")
+                shown.ok_callback()
+                local credentials = shown
+                assert(credentials.input_fields and #credentials.input_fields == 2, "no username and password")
+                assert(credentials.input_fields[2].text_type == "password", "the password is shown as typed")
+                credentials.input_fields[1]:setText(abs.user)
+                credentials.input_fields[2]:setText(abs.password)
+                credentials.buttons[1][2].callback()
+            end)
+            UIManager.show = real_show
+            assert(ok, err)
+        end, 120)
+
+        step_when("Audiobookshelf: the token is kept 0600, the password nowhere, and its library lists", function()
+            return abs.source and abs.source:signed_in() and abs.view.menu ~= nil
+        end, function()
+            local path = abs.source.account.path
+            assert(abs.source:signed_in(), "not signed in")
+            local text = assert(read_file(path), "no account file")
+            assert(file_mode(path) == "600", "account file mode " .. file_mode(path))
+            assert(not text:find(abs.password, 1, true), "the password was saved")
+            assert(not read_file(abs.library.path) or not read_file(abs.library.path):find(
+                abs.source.account.data.access_token, 1, true), "a token in the library file")
+            logger.warn("SMOKE abs signed in as " .. tostring(abs.source.account:username())
+                .. " on " .. tostring(abs.source.account.data.server_version))
+            local menu = abs.view.menu
+            assert(menu.title:find("Audiobookshelf", 1, true), "title " .. tostring(menu.title))
+            assert(#menu.item_table >= 1, "no shows")
+            abs.show = menu.item_table[1].show
+            logger.warn("SMOKE abs show: " .. tostring(abs.show.title) .. ", " .. tostring(abs.show.episodes) .. " episodes")
+            -- The sources stay apart: nothing joined the podcast list.
+            assert(#abs.library:subscriptions() == 0, "a server show became a subscription")
+            local items = abs.view:menu_items()
+            assert(items[1].text_func():find("127.0.0.1", 1, true), items[1].text_func())
+            abs.view:open_show(abs.show)
+        end, 60)
+
+        step_when("Audiobookshelf: a show's episodes open in the episode list", function()
+            return abs.view and abs.view.episodes and abs.view.episodes.menu ~= nil
+        end, function()
+            local rows = abs.view.episodes.menu.item_table
+            assert(#rows >= 2, "rows: " .. #rows)
+            abs.episodes = abs.view.feed.episodes
+            for index, episode in ipairs(abs.episodes) do
+                assert(episode.feed_url == "abs:" .. abs.show.id, "feed_url " .. tostring(episode.feed_url))
+                assert(rows[index].text == episode.title, "row " .. index)
+            end
+            assert(abs.view.episodes.menu.title:find("Audiobookshelf", 1, true), "the list does not say where it is from")
+            -- Download goes through the queue, with the sign-in as a header.
+            abs.view.episodes:_download(abs.episodes[2], abs.view.feed)
+            assert(require("queue").is_running(), "the download did not start")
+        end, 60)
+
+        step_when("Audiobookshelf: the download lands, whole, through the queue", function()
+            return abs.library:is_downloaded(abs.episodes[2]) and not require("queue").is_running()
+        end, function()
+            local path = assert(abs.library:download_path(abs.episodes[2]), "not downloaded")
+            local size = #assert(read_file(path))
+            assert(size == abs.episodes[2].size, size .. " bytes, the server says " .. tostring(abs.episodes[2].size))
+            assert(not read_file(abs.library.path):find(abs.source.account.data.access_token, 1, true),
+                "a token in the library file")
+            logger.warn("SMOKE abs downloaded " .. size .. " bytes")
+
+            local Util = require("koaudio.util")
+            if not Util.has_command("mpv") then
+                skipped = skipped + 1
+                logger.warn("SMOKE SKIP: Audiobookshelf stream (no mpv)")
+                return
+            end
+            local DataStorage = require("datastorage")
+            local run_dir = DataStorage:getDataDir() .. "/abs-smoke-run"
+            os.execute("mkdir -p '" .. run_dir .. "'")
+            abs.player = Player.new{ backend = "mpv", runtime_dir = run_dir }
+            -- Not downloaded, so it streams.
+            abs.view.episodes:_play(abs.episodes[1], false)
+            assert(abs.started == abs.episodes[1], "the stream did not start")
+            abs.pid = abs.player.backend.pid
+            logger.warn("SMOKE abs mpv pid: " .. tostring(abs.pid))
+            local handle = assert(io.open("/proc/" .. tostring(abs.pid) .. "/cmdline", "rb"))
+            abs.cmdline = handle:read("*a"):gsub("%z", " ")
+            handle:close()
+
+            step_when("Audiobookshelf: the stream plays with the token off mpv's command line", function()
+                return abs.player:tick() == "playing" and (tonumber(abs.player.status.elapsed) or 0) >= 1
+            end, function()
+                local token = abs.source.account.data.access_token
+                assert(abs.player.state == "playing", "mpv: " .. tostring(abs.player.status.error))
+                assert(not abs.cmdline:find(token, 1, true), "the token is on mpv's command line")
+                assert(not abs.cmdline:find("Bearer", 1, true), "a header is on mpv's command line")
+                assert(abs.cmdline:find("--include=", 1, true), "no include file: " .. abs.cmdline)
+                assert(not read_file(abs.player.backend.headers_path), "the headers file outlived the start")
+                local log = read_file(abs.player.backend.log_path) or ""
+                assert(not log:find(token, 1, true), "the token is in mpv's log")
+                local pipe = io.popen("ps -eo args 2>/dev/null")
+                local listing = pipe and pipe:read("*a") or ""
+                if pipe then pipe:close() end
+                assert(not listing:find(token, 1, true), "the token shows in ps")
+                local duration = tonumber(abs.player.status.duration) or 0
+                assert(math.abs(duration - (abs.episodes[1].duration or 0)) <= 1, "duration " .. duration)
+                logger.warn("SMOKE abs streamed " .. tostring(abs.player.status.elapsed) .. " s, cmdline clean")
+                abs.player:stop()
+                restore()
+            end, 30)
+        end, 60)
+    else
+        skipped = skipped + 1
+        logger.warn("SMOKE SKIP: Audiobookshelf (set PODCAST_SMOKE_ABS_URL)")
+    end
+
     step("plugin instantiates and registers a menu", function()
         local Podcasts = require("main")
         local registered

@@ -43,6 +43,23 @@ function Util.write_file_atomic(path, content)
     return os.rename(tmp, path)
 end
 
+--- Writes `content` to `path`, readable by this user only: the file is
+-- created empty under umask 077, then filled, so it is never readable by
+-- anyone else even for a moment. For what must not be world-readable, such as
+-- a request header carrying a sign-in. Returns true, or false.
+function Util.write_private(path, content)
+    os.execute("umask 077 && : > " .. Util.shell_escape(path) .. " 2>/dev/null")
+    local f = io.open(path, "wb")
+    if not f then return false end
+    local ok = f:write(content)
+    f:close()
+    if not ok then
+        os.remove(path)
+        return false
+    end
+    return true
+end
+
 --- Parses the key=value status format described in docs/PROTOCOL.md.
 -- Unknown keys are kept as strings; the caller coerces what it cares about.
 function Util.parse_status(content)
@@ -85,17 +102,15 @@ function Util.clamp(n, lo, hi)
 end
 
 --- A writable scratch directory for status files, FIFOs and logs.
+-- The names are looked up one by one: a list of their values would start with
+-- a nil whenever SHOUTKIT_RUNTIME_DIR is unset, and ipairs stops at a nil, so
+-- everything landed in the working directory.
 function Util.runtime_dir()
-    local candidates = {
-        os.getenv("SHOUTKIT_RUNTIME_DIR"),
-        os.getenv("XDG_RUNTIME_DIR"),
-        os.getenv("TMPDIR"),
-        "/tmp",
-    }
-    for _, dir in ipairs(candidates) do
+    for _, name in ipairs({ "SHOUTKIT_RUNTIME_DIR", "XDG_RUNTIME_DIR", "TMPDIR" }) do
+        local dir = os.getenv(name)
         if dir and dir ~= "" then return (dir:gsub("/$", "")) end
     end
-    return "."
+    return "/tmp"
 end
 
 return Util

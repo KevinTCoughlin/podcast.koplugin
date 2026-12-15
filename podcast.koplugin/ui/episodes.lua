@@ -16,6 +16,10 @@ the download growing, a failure is retried on the next connection, and
 "Cancel download" kills the subprocess and keeps the partial file that
 `net/fetch.lua` resumes from. Offline, the button says "Download on next
 connect" and does exactly that.
+
+The same list shows an Audiobookshelf show (ui/abs.lua). Its `source`
+(abs/source.lua) adds the sign-in to a stream and swaps in the download URL
+for the queue; for an RSS show there is no source and nothing changes.
 ]]
 
 local ButtonDialog = require("ui/widget/buttondialog")
@@ -60,6 +64,8 @@ function Episodes.new(opts)
         inbox = opts.inbox,
         -- Rows above the episodes: { text, action }.
         extra_items = opts.extra_items,
+        -- Where the episodes come from when it is not a feed (abs/source.lua).
+        source = opts.source,
     }, Episodes)
 end
 
@@ -256,13 +262,15 @@ end
 -- list follows the download as it grows (`_watch`).
 function Episodes:_download(episode, feed)
     local online = NetworkMgr:isConnected() and self.start_queue ~= nil
+    -- An Audiobookshelf episode queues with its download URL.
+    local queued = self.source and self.source.queue_episode(episode) or episode
     local ok, why
     if online then
-        ok, why = Queue.download_now(self.library, episode)
+        ok, why = Queue.download_now(self.library, queued)
     elseif Queue.contains(self.library, episode) then
         ok = true
     else
-        ok, why = Queue.add(self.library, episode)
+        ok, why = Queue.add(self.library, queued)
     end
     if not ok then
         show_error(({
@@ -367,6 +375,15 @@ function Episodes:_play(episode, resume)
             return
         end
     end
+    local item = { url = source, title = episode.title, kind = "file" }
+    if not downloaded and self.source then
+        -- The sign-in an Audiobookshelf stream needs, as request headers.
+        local ok, why = self.source:stream_item(episode, item, player)
+        if not ok then
+            show_error(_("Could not play this episode.\n\n") .. tostring(why))
+            return
+        end
+    end
 
     -- The show's own speed, else the default; started at it, so the first
     -- second is not at 1x. Where the backend has no speed this is a no-op.
@@ -374,11 +391,7 @@ function Episodes:_play(episode, resume)
         player:set_speed(self.library:speed_for(episode.feed_url))
     end
 
-    local ok, err = player:play{
-        url = source,
-        title = episode.title,
-        kind = "file",
-    }
+    local ok, err = player:play(item)
     if not ok then
         show_error(_("Could not play this episode.\n\n") .. tostring(err))
         return

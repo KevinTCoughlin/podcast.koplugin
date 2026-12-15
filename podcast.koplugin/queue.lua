@@ -33,6 +33,12 @@ cancelling as a queued one, and never puts a modal over the list.
 
 Live progress falls out of the polling: while a download runs, every poll
 reads the size of the file on disk, which the queue list shows.
+
+An Audiobookshelf episode (feed_url "abs:…") queues like any other, with its
+download URL on the server. Its sign-in is not saved with the queue: the run
+asks `opts.headers_for(entry)` for the headers just before each download,
+and one that cannot get them (signed out, say) fails the attempt with that
+reason.
 ]]
 
 local Library = require("library")
@@ -267,8 +273,8 @@ end
 --- Downloads one entry: the audio, then its transcript and chapters. Runs in
 -- the subprocess (or inline). `request` is plain data: url, path,
 -- download_dir, transcript, chapters, transcript_stem, fetch_kind,
--- user_agent. Returns { size, transcript_path, chapters_path } or
--- { size, error }.
+-- user_agent, and headers for the audio only. Returns { size,
+-- transcript_path, chapters_path } or { size, error }.
 function Queue.download(request, fetch)
     local ok, lfs = pcall(require, "libs/libkoreader-lfs")
     if ok and lfs then
@@ -277,7 +283,7 @@ function Queue.download(request, fetch)
         os.execute("mkdir -p '" .. request.download_dir:gsub("'", "'\\''") .. "'")
     end
     fetch = fetch or require("net.fetch").new(request.fetch_kind, { user_agent = request.user_agent })
-    local size, err = fetch:download(request.url, request.path)
+    local size, err = fetch:download(request.url, request.path, request.headers and { headers = request.headers })
     if err then return { size = size, error = tostring(err) } end
     local transcript_path
     if request.transcript then
@@ -293,7 +299,9 @@ end
 --
 -- `opts.run` is the runner (Background.run by default; run_inline in the CLI
 -- and specs), `opts.fetch` a fetch for inline runs, `opts.fetch_kind` and
--- `opts.user_agent` what a subprocess builds its own from. Callbacks, all
+-- `opts.user_agent` what a subprocess builds its own from.
+-- `opts.headers_for(entry)` returns the headers an entry's download needs
+-- (or nil for none), or nil and an error to fail the attempt. Callbacks, all
 -- optional: `on_progress()` at every poll, `on_item(entry, result)` after
 -- each download, `on_finished(summary)` when the run ends, after the library
 -- is saved. `opts.sweep()` runs once at the end, when anything downloaded.
@@ -330,6 +338,16 @@ function Queue.start(library, opts)
             return step()
         end
 
+        local headers, headers_err
+        if opts.headers_for then headers, headers_err = opts.headers_for(entry) end
+        if headers_err then
+            Queue.record_failure(library, entry, headers_err, false)
+            this.summary.failed[#this.summary.failed + 1] = entry
+            library:save()
+            if opts.on_item then opts.on_item(entry, { error = headers_err }) end
+            return step()
+        end
+
         local path = library:episode_path(entry)
         local before = Fetch.file_size(path)
         local request = {
@@ -341,6 +359,7 @@ function Queue.start(library, opts)
             transcript_stem = path:gsub("%.[%w]+$", ""),
             fetch_kind = opts.fetch_kind,
             user_agent = opts.user_agent,
+            headers = headers,
         }
         local fetch = opts.fetch
         local mine = { entry = entry, path = path, bytes = before }

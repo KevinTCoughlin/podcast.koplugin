@@ -85,6 +85,14 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
       readable whole in KOReader's text viewer
 - [ ] Audiobookshelf as an alternative source; it already manages podcast
       libraries server-side, and `absclient.lua` in audiobook.koplugin is prior art
+  - [x] Connect: server address, then username and password for a token
+        (access and refresh tokens, never the password, 0600 file); https,
+        or http on the local network only, with a warning
+  - [x] Browse the server's podcast libraries, shows and episodes, apart
+        from the RSS subscriptions; play by streaming with the token as a
+        header (off mpv's command line), or download through the queue
+  - [ ] Sync listening progress both ways (`/api/me/progress`)
+  - Podcasts only: audiobook libraries are not browsed
 - [ ] Publish to the `koreader-plugin` topic once a device backend works
 
 ## Explicitly not planned

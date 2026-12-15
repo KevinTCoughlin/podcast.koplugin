@@ -15,6 +15,13 @@ files, both created in the runtime directory:
 
 Nothing here blocks: the spawn returns as soon as the shell has backgrounded
 mpv, and poll() is a single file read.
+
+`item.headers` ({ name = value }) are sent with every HTTP request mpv makes
+for the item, for a server that wants a sign-in. They never go on mpv's
+command line, which any user can read with `ps`: they go in a config file
+(`<base>.headers.conf`, `http-header-fields`) created mode 0600, passed with
+`--include=<path>`, and deleted as soon as mpv reports in (it reads its
+options before it runs the control script) and at stop.
 ]]
 
 local Util = require("koaudio.util")
@@ -32,6 +39,7 @@ MpvBackend.capabilities = {
     seek = true,
     volume = true,
     metadata = true,
+    headers = true, -- `item.headers`, kept off the command line
 }
 
 --- mpv is the only backend that can be probed this cheaply; the device ones
@@ -49,6 +57,7 @@ function MpvBackend.new(opts)
         command_path = base .. ".command",
         pid_path = base .. ".pid",
         log_path = base .. ".log",
+        headers_path = base .. ".headers.conf",
         seq = 0,
         pid = nil,
         volume = opts.volume or 70,
@@ -68,12 +77,43 @@ function MpvBackend:send(verb, arg)
     return true
 end
 
+--- `headers` as the value of mpv's `http-header-fields`, or nil and an error
+-- for a header that could break out of it: a name that is not a token, or a
+-- value with a control character or a comma (the list separator).
+local function header_fields(headers)
+    local fields = {}
+    for name, value in pairs(headers) do
+        if type(name) ~= "string" or not name:match("^[%w%-]+$")
+            or type(value) ~= "string" or value:find("[%c,]") then
+            return nil, "unsafe request header"
+        end
+        fields[#fields + 1] = name .. ": " .. value
+    end
+    table.sort(fields)
+    return table.concat(fields, ",")
+end
+
+MpvBackend.header_fields = header_fields
+
 function MpvBackend:play(item, opts)
     if not item or not item.url or item.url == "" then
         return false, "no URL"
     end
     opts = opts or {}
     self:stop()
+
+    local include
+    if type(item.headers) == "table" and next(item.headers) ~= nil then
+        local fields, err = header_fields(item.headers)
+        if not fields then return false, err end
+        -- %N% quotes the value byte for byte, so nothing in it is read as
+        -- config syntax.
+        if not Util.write_private(self.headers_path,
+            "http-header-fields=%" .. #fields .. "%" .. fields .. "\n") then
+            return false, "cannot write " .. self.headers_path
+        end
+        include = self.headers_path
+    end
 
     -- Truncated, not appended: sequence numbers restart with each player, so a
     -- leftover file from the last run would look like commands from the future.
@@ -98,6 +138,7 @@ function MpvBackend:play(item, opts)
         "--speed=" .. string.format("%.3f", Util.clamp(tonumber(opts.speed) or 1, 0.25, 4)),
         "--audio-pitch-correction=yes",
     }
+    if include then args[#args + 1] = "--include=" .. Util.shell_escape(include) end
     if item.kind == "stream" then
         -- Radio needs a real buffer on a slow link; a file does not, and
         -- caching a whole podcast episode into RAM would be hostile on a device
@@ -120,6 +161,7 @@ function MpvBackend:play(item, opts)
 
     local pid = tonumber((Util.read_file(self.pid_path) or ""):match("%d+"))
     if not pid then
+        os.remove(self.headers_path)
         return false, "failed to start mpv (see " .. self.log_path .. ")"
     end
     self.pid = pid
@@ -137,6 +179,7 @@ function MpvBackend:stop()
         self.pid = nil
     end
     os.remove(self.status_path)
+    os.remove(self.headers_path)
     return true
 end
 
@@ -167,6 +210,7 @@ function MpvBackend:seek_to(seconds) return self:send("seek_to", tonumber(second
 function MpvBackend:poll()
     if not self.pid then return nil end
     if not Util.pid_alive(self.pid) then
+        os.remove(self.headers_path)
         self.pid = nil
         local status = Util.parse_status(Util.read_file(self.status_path))
         -- A player that exited without writing a terminal state died on us.
@@ -175,7 +219,11 @@ function MpvBackend:poll()
         end
         return { state = "error", error = "player exited unexpectedly" }
     end
-    return Util.parse_status(Util.read_file(self.status_path))
+    local status = Util.parse_status(Util.read_file(self.status_path))
+    -- mpv has read its options by the time its control script writes a
+    -- status, so the headers file has done its job.
+    if status then os.remove(self.headers_path) end
+    return status
 end
 
 function MpvBackend:is_running()

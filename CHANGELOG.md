@@ -170,6 +170,41 @@
   background tick comes early when the timer is due. `sleep` fuzz target, and
   emulator steps that use the chooser on the real widgets and let an
   end-of-chapter timer at 1.5× stop playback in the reader.
+- Audiobookshelf as a second source of episodes (Tools → Podcasts →
+  Audiobookshelf, `abs/`, `ui/abs.lua`, and `kopod abs`). Connect asks for
+  the server's address, then a username and password; the password is sent
+  once and never kept, and what is kept is the access and refresh tokens
+  (Audiobookshelf 2.26+; the single non-expiring token of an older server
+  otherwise), in `podcast-abs.lua` beside the settings, mode 0600. An access
+  token about to expire is refreshed before a request, and a 401 refreshes
+  and retries once; a refused refresh token signs out. https anywhere; plain
+  http only for a local address (private, link-local, loopback, tailnet,
+  `.local`, `.lan`, single-label names), after a warning, and refused for
+  anything else. Browse lists the server's podcast libraries (straight to the
+  shows when there is one), their shows a page at a time, and a show's
+  episodes newest first, in the usual episode list, titled "Audiobookshelf
+  · …"; none of it becomes a subscription, so refresh, auto-refresh and
+  auto-delete leave it alone. Play streams from the server with the token as
+  an `Authorization` header; Download queues the episode's
+  `/file/<ino>/download` URL (which respects the account's download
+  permission) and the queue asks for the header just before each download,
+  only ever for a URL on the signed-in server. The token never reaches a
+  command line, a log, the library file or a status file: KOReader's
+  luasocket keeps it in memory, the CLI's curl reads requests from a 0600
+  config file (`-K`) and download headers from a 0600 file (`-H @file`), a
+  download with a sign-in follows no redirect, and mpv reads it from a 0600
+  include file deleted as soon as mpv reports in. Every reply is checked
+  field by field (plain ids only in paths, clean titles, finite numbers,
+  episodes without audio on the server left out). Audiobook libraries are
+  skipped: podcasts only for now. `abs` fuzz target; `abs_spec` against a
+  mock server; emulator steps behind `PODCAST_SMOKE_ABS_URL`, with a check
+  that the tokens are in no other file and the password in none.
+- `Fetch:download` takes `opts.headers`, kept off curl's command line, with
+  redirects off when there are any.
+- `koaudio` (changed here first; see "Not yet"): `item.headers` on the mpv
+  backend (`capabilities.headers`), passed as `http-header-fields` in a 0600
+  file given with `--include`, never on the command line; and
+  `Util.write_private`.
 - `koaudio` (changed here first; see "Not yet"): a `speed` capability.
   `Player:set_speed(rate)` (clamped to 0.25–4, remembered for the next
   `play()` like the volume, refused for a live stream and where the backend
@@ -214,6 +249,10 @@
   asks for it. Download file names gain a short per-feed prefix.
 
 ### Fixed
+- koaudio's `Util.runtime_dir` put the player's status, command and log
+  files in the working directory whenever `SHOUTKIT_RUNTIME_DIR` was unset
+  (an `ipairs` over a list starting with nil stops at once), rather than in
+  `XDG_RUNTIME_DIR`, `TMPDIR` or `/tmp` as it meant to.
 - Opening a book no longer stops the episode. KOReader builds a plugin
   instance per screen and closes the old one as it goes; the player belonged
   to the file manager's instance, which stopped it on `CloseWidget` as the
@@ -281,3 +320,9 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
   shoutkit.koplugin, where `koaudio` is authored (shoutkit #7). It still has
   to be published from there (`just publish-koaudio`) before the next
   `just vendor-koaudio` here.
+- Two more `koaudio` changes were made here and have to go to
+  shoutkit.koplugin before the next `just vendor-koaudio`: the mpv
+  backend's `item.headers` (with `Util.write_private`), and the
+  `Util.runtime_dir` fix.
+- Audiobookshelf: listening progress is not synced yet, and audiobook
+  libraries are not browsed.
