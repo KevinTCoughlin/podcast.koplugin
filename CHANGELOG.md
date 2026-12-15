@@ -108,10 +108,24 @@
   queued episode, nor one the current run downloaded until the run ends,
   and sweeps once when the run ends. Downloading an episode by hand takes
   it out of the queue.
+- Chapters. `<podcast:chapters>` (the JSON chapters format) is downloaded
+  with the episode, by hand, from the queue and with `kopod download`; when a
+  feed has none, or it cannot be fetched, the chapter frames (ID3v2.3/2.4
+  CHAP and CTOC) of the downloaded MP3 are read instead. Either way one small
+  `<episode>.chapters.json` is kept beside the audio and deleted with it.
+  Now playing shows "Chapter 3/12: Title", in the repaint the position
+  already causes, and "« Chapter" / "Chapter »" buttons that seek to the
+  chapter's start ("«" goes to the chapter before when pressed within three
+  seconds of a start). The buttons are hidden when the backend cannot seek
+  (ALSA) or for a stream. Chapters marked `"toc": false` are left out, as
+  the format says. Bounded: a 1 MB document, 1000 chapters, 200-byte titles;
+  an ID3 tag is read frame header by frame header, skipping cover art and
+  other frames without reading them, at most 2 MB in all. `kopod chapters`
+  lists them.
 - `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
-  parser, OPML, transcripts, retention, auto-refresh and the saved download
-  queue (`just fuzz`, or
+  parser, OPML, transcripts, chapters (JSON and ID3), retention,
+  auto-refresh and the saved download queue (`just fuzz`, or
   `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed

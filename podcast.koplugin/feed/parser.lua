@@ -17,6 +17,7 @@ Built on the pull parser in feed/xml.lua, so a multi-megabyte feed with a
 thousand episodes is processed one event at a time and never held as a tree.
 ]]
 
+local Chapters = require("feed.chapters")
 local DateTime = require("feed.datetime")
 local Transcript = require("feed.transcript")
 local Url = require("feed.url")
@@ -135,6 +136,7 @@ local STRUCTURAL = {
     ["enclosure"] = true,
     ["media:content"] = true,
     ["podcast:transcript"] = true,
+    ["podcast:chapters"] = true,
 }
 
 --- Collapses show-notes HTML to something displayable in a list.
@@ -194,6 +196,8 @@ local function finish_episode(raw, opts)
         image = raw.image,
         -- The best of the item's <podcast:transcript> links (feed/transcript.lua).
         transcript = Transcript.choose(raw.transcripts),
+        -- The item's <podcast:chapters>, when it is JSON (feed/chapters.lua).
+        chapters = raw.chapters,
     }
 end
 
@@ -316,6 +320,13 @@ function Parser.parse(document, opts)
                             language = attrs.language, rel = attrs.rel,
                         }
                     end
+                end
+
+            elseif name == "podcast:chapters" then
+                -- <podcast:chapters url type/>: one per item; the first usable.
+                if item and not item.chapters then
+                    local attrs = event.attrs
+                    item.chapters = Chapters.choose({ url = absolute(attrs.url), type = attrs.type })
                 end
 
             elseif name == "itunes:image" then

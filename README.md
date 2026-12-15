@@ -78,6 +78,18 @@ $ bin/kopod transcript 1 2 --at 754
 Guest: and that is the whole trick, really.
 ```
 
+**Chapters** come down with the episode too: the feed's
+`<podcast:chapters>`, or else the chapter marks in the MP3 itself. Now
+playing shows the chapter you are in, and **« Chapter** / **Chapter »** jump
+between them where the audio backend can seek.
+
+```console
+$ bin/kopod chapters 1 2
+  1.     0:00  Cold open
+  2.     1:35  The interview
+  3.    15:00  Listener mail
+```
+
 **Auto-refresh on connect** (off by default) refreshes your shows when the
 Wi-Fi comes up for any reason, at most every few hours, and lists what is new
 under **New episodes**, a few per show. It never turns the Wi-Fi on itself and
@@ -132,7 +144,7 @@ podcast.koplugin/
   ui/
     subscriptions.lua  the show list, add-by-URL, refresh-all
     episodes.lua       episode list, download and playback actions
-    nowplaying.lua     transport, seek, position persistence, transcript line
+    nowplaying.lua     transport, seek, chapters, position, transcript line
     transcript.lua     the transcript in KOReader's TextViewer
     queue.lua          the download queue, with live progress
   feed/
@@ -140,6 +152,8 @@ podcast.koplugin/
     parser.lua       RSS 2.0 + Atom -> channel + episodes with audio
     opml.lua         OPML import and export, on the same pull parser
     transcript.lua   podcast:transcript: SRT, WebVTT, HTML, JSON -> timed cues
+    chapters.lua     podcast:chapters JSON, kept beside the audio
+    id3.lua          ID3v2 CHAP/CTOC chapter frames from a downloaded MP3
     datetime.lua     RFC 822 / RFC 3339 dates, iTunes durations
   net/fetch.lua      feed GET, and resumable episode download
   library.lua        subscriptions + per-episode state, as a Lua literal
@@ -186,22 +200,23 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 290 unit tests, dependency-free runner
+just test              # 314 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 35 widget checks
+just emulator-smoke    # load into real KOReader, assert 37 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
 just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 ```
 
-`just fuzz [iterations] [seed] [target]` mutates real-shaped feeds, OPML files
-and transcripts, and checks properties (never raises, only http(s) feed URLs, export then
+`just fuzz [iterations] [seed] [target]` mutates real-shaped feeds, OPML files,
+transcripts, chapters and ID3 tags, and checks properties (never raises, only http(s) feed URLs, export then
 import gives the same list back, retention never deletes the playing episode
 or anything outside the download folder, auto-refresh keeps to its per-show
 cap and never lists an episode twice, a saved queue reads back well formed
-and unchanged, no case slower than half a second). Every case
+and unchanged, an intact ID3 tag gives back exactly the chapters it was
+built with, no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.
 
 `just emulator-smoke` is the one that matters. Unit tests cannot catch a wrong

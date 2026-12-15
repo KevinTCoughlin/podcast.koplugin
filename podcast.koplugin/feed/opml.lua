@@ -88,6 +88,10 @@ local function from_latin1(bytes)
     return (bytes:gsub("[\128-\255]", function(char) return utf8_char(char:byte()) end))
 end
 
+-- Also what ID3 text frames are decoded with (feed/id3.lua).
+Opml.from_utf16 = from_utf16
+Opml.from_latin1 = from_latin1
+
 --- The document as UTF-8, without a byte order mark.
 function Opml.to_utf8(document)
     local head = document:sub(1, 3)

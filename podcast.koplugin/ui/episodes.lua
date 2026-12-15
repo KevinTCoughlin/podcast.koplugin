@@ -233,7 +233,8 @@ function Episodes:_download(episode, feed)
     local download_dir = self.library.download_dir
     local url = episode.url
     local transcript = episode.transcript
-    local transcript_stem = transcript and path:gsub("%.[%w]+$", "")
+    local chapters = episode.chapters
+    local stem = path:gsub("%.[%w]+$", "")
     local fetch_kind = self.fetch.kind
     local user_agent = self.fetch.user_agent
 
@@ -255,9 +256,11 @@ function Episodes:_download(episode, feed)
                 -- does not fail the download.
                 local transcript_path
                 if transcript then
-                    transcript_path = require("feed.transcript").fetch(fetch, transcript, transcript_stem)
+                    transcript_path = require("feed.transcript").fetch(fetch, transcript, stem)
                 end
-                return { size = size, transcript_path = transcript_path }
+                -- Chapters likewise: the feed's, else the MP3's own frames.
+                local chapters_path = require("feed.chapters").for_download(fetch, chapters, path, stem)
+                return { size = size, transcript_path = transcript_path, chapters_path = chapters_path }
             end, message)
 
             if not completed then
@@ -274,6 +277,9 @@ function Episodes:_download(episode, feed)
             self.library:mark_downloaded(episode, path, result.size)
             if result.transcript_path then
                 self.library:mark_transcript(episode, result.transcript_path)
+            end
+            if result.chapters_path then
+                self.library:mark_chapters(episode, result.chapters_path)
             end
             -- Downloaded by hand: the queue has nothing left to do for it.
             Queue.remove_episode(self.library, episode)

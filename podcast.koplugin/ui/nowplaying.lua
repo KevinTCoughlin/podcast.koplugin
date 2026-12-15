@@ -16,6 +16,7 @@ local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local _ = require("gettext")
 
+local Chapters = require("feed.chapters")
 local DateTime = require("feed.datetime")
 local Transcript = require("feed.transcript")
 local TranscriptView = require("ui/transcript")
@@ -64,6 +65,8 @@ function NowPlaying:_status_text()
             lines[#lines + 1] = position
         end
         if state == "paused" then lines[#lines + 1] = _("Paused") end
+        local chapter = self:_chapter_text(elapsed)
+        if chapter then lines[#lines + 1] = chapter end
         local cue = self:_cue_text(elapsed)
         if cue then lines[#lines + 1] = "\n" .. cue end
     end
@@ -79,6 +82,83 @@ function NowPlaying:_load_transcript()
     if not self.transcript_path then return end
     local parsed = Transcript.load(self.transcript_path)
     self.cues = parsed and parsed.cues
+end
+
+--- Loads the episode's chapters once: the kept file a download wrote, or for
+-- a download made before chapters existed, the MP3's own ID3 frames (a few
+-- small reads, see feed/id3.lua).
+function NowPlaying:_load_chapters()
+    if self.chapters_loaded then return end
+    self.chapters_loaded = true
+    local path = self.library:chapters_path(self.episode)
+    if path then
+        self.chapters = Chapters.load(path)
+        return
+    end
+    local audio = self.library:download_path(self.episode)
+    if audio then self.chapters = require("feed.id3").chapters_from_file(audio) end
+end
+
+--- "Chapter 3/12: Title" for the chapter playing at `elapsed`. It changes
+-- only at a chapter boundary, in the repaint the position already causes.
+function NowPlaying:_chapter_text(elapsed)
+    local list = self.chapters
+    local index = list and Chapters.at(list, elapsed)
+    if not index then return nil end
+    local title = list[index].title
+    if title then return string.format(_("Chapter %d/%d: %s"), index, #list, title) end
+    return string.format(_("Chapter %d/%d"), index, #list)
+end
+
+--- Whether the backend can jump to a chapter. ALSA cannot seek at all, and a
+-- stream never can; for those the chapter buttons are not shown.
+function NowPlaying:_can_seek()
+    local player = self.player
+    local backend = player.backend
+    if not backend or not player:capabilities().seek then return false end
+    if player.item and player.item.kind == "stream" then return false end
+    return backend.seek_to ~= nil or backend.seek ~= nil
+end
+
+--- Seeks to `seconds` from the start: absolutely where the backend can,
+-- otherwise by the difference from where it is. Rounded up to a whole second,
+-- because GStreamer seeks to whole seconds and rounding a chapter's start
+-- down would land in the chapter before it.
+function NowPlaying:_seek_to(seconds)
+    seconds = math.ceil(seconds)
+    local player = self.player
+    local ok, err
+    if player.backend.seek_to then
+        ok, err = player.backend:seek_to(seconds)
+    else
+        ok, err = player:seek(seconds - (tonumber(player.status.elapsed) or 0))
+    end
+    self:_after_seek(ok, err)
+end
+
+function NowPlaying:_chapter_buttons()
+    if not self.chapters or not self:_can_seek() then return nil end
+    local elapsed = tonumber(self.player.status.elapsed) or 0
+    local previous = Chapters.previous_start(self.chapters, elapsed)
+    local following = Chapters.next_start(self.chapters, elapsed)
+    return {
+        {
+            text = _("« Chapter"),
+            enabled = previous ~= nil,
+            callback = function()
+                local target = Chapters.previous_start(self.chapters, tonumber(self.player.status.elapsed) or 0)
+                if target then self:_seek_to(target) end
+            end,
+        },
+        {
+            text = _("Chapter »"),
+            enabled = following ~= nil,
+            callback = function()
+                local target = Chapters.next_start(self.chapters, tonumber(self.player.status.elapsed) or 0)
+                if target then self:_seek_to(target) end
+            end,
+        },
+    }
 end
 
 --- The line being spoken at `elapsed`, shortened to fit. The screen already
@@ -114,9 +194,12 @@ function NowPlaying:_show_transcript()
 end
 
 function NowPlaying:_seek(seconds)
-    local ok, err = self.player:seek(seconds)
+    self:_after_seek(self.player:seek(seconds))
+end
+
+function NowPlaying:_after_seek(ok, err)
     if not ok then
-        UIManager:show(InfoMessage:new{ text = tostring(err), timeout = 3 })
+        UIManager:show(InfoMessage:new{ text = tostring(err or _("Could not seek.")), timeout = 3 })
         return
     end
     -- Give the backend a moment to move before repainting, otherwise the
@@ -129,6 +212,8 @@ end
 
 function NowPlaying:_buttons()
     local buttons = self:_transport_buttons()
+    local chapter_row = self:_chapter_buttons()
+    if chapter_row then table.insert(buttons, 2, chapter_row) end
     if self.transcript_path then
         table.insert(buttons, #buttons, {
             {
@@ -222,6 +307,7 @@ end
 
 function NowPlaying:show()
     self:_load_transcript()
+    self:_load_chapters()
     self.dialog = ButtonDialog:new{
         title = self:_status_text(),
         title_align = "center",

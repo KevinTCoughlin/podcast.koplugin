@@ -57,7 +57,9 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
 
 ## Later
 
-- [ ] Chapters (`podcast:chapters`, and ID3 chapter frames)
+- [x] Chapters (`podcast:chapters`, and ID3 chapter frames) — kept beside the
+      episode like a transcript; now playing shows the chapter playing and,
+      where the backend can seek, jumps to the previous or next one
 - [x] Transcripts (`podcast:transcript`) — the one podcast feature an e-reader
       is genuinely *better* at than a phone. SRT/VTT, then HTML, then JSON;
       kept beside the episode, followed line by line on now playing, and
