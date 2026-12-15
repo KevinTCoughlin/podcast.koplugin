@@ -19,6 +19,9 @@ Implementation order that avoids building everything at once:
      which has a real speaker);
   2. Bluetooth A2DP via BlueALSA, pairing delegated to kobo.koplugin;
   3. network streaming, which needs the decoder daemon.
+
+No `capabilities.speed`: `aplay` takes PCM at a fixed rate, so a playback rate
+would have to be time-stretched in the decoder in front of it.
 ]]
 
 local Util = require("koaudio.util")

@@ -365,6 +365,12 @@ function Episodes:_play(episode, resume)
         end
     end
 
+    -- The show's own speed, else the default; started at it, so the first
+    -- second is not at 1x. Where the backend has no speed this is a no-op.
+    if player:capabilities().speed then
+        player:set_speed(self.library:speed_for(episode.feed_url))
+    end
+
     local ok, err = player:play{
         url = source,
         title = episode.title,

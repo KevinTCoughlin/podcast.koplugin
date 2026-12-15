@@ -60,3 +60,49 @@ describe("mpv_control status file", function()
         assert_.equal("broken state=stopped", status.error)
     end)
 end)
+
+describe("mpv_control playback speed", function()
+    --- The control script against an mpv whose properties are a table, with
+    -- its command file and timers reachable.
+    local function load_with_properties(properties, command_path)
+        local timers = {}
+        local mp = {
+            get_property_native = function() return {} end,
+            get_property_bool = function(name) return properties[name] == true end,
+            get_property = function(name) return properties[name] end,
+            get_property_number = function(name) return properties[name] end,
+            set_property_bool = function(name, value) properties[name] = value end,
+            set_property_number = function(name, value) properties[name] = value end,
+            commandv = function() end,
+            observe_property = function() end,
+            add_periodic_timer = function(_, fn) timers[#timers + 1] = fn end,
+            register_event = function() end,
+        }
+        local fake_os = setmetatable({
+            getenv = function(name)
+                if name == "KOAUDIO_STATUS" then return STATUS end
+                if name == "KOAUDIO_COMMAND" then return command_path end
+            end,
+        }, { __index = os })
+        local chunk = assert(loadfile(SCRIPT))
+        setfenv(chunk, setmetatable({ mp = mp, os = fake_os }, { __index = _G }))
+        chunk()
+        return timers
+    end
+
+    it("applies a speed command in range, reports it, and keeps elapsed in media time", function()
+        local properties = { speed = 1, ["time-pos"] = 90.7, duration = 1800 }
+        local commands = STATUS .. ".command"
+        local timers = load_with_properties(properties, commands)
+        local handle = assert(io.open(commands, "w"))
+        handle:write("1 speed 1.500\n2 speed 0.01\n3 speed fast\n4 speed 1e9\n")
+        handle:close()
+        -- The second timer polls commands (the first writes status).
+        timers[2]()
+        os.remove(commands)
+        assert_.equal(1.5, properties.speed, "only the in-range rate is applied")
+        local status = read_status()
+        assert_.equal("1.500", status.speed)
+        assert_.equal("90", status.elapsed)
+    end)
+end)

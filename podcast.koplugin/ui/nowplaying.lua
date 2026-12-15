@@ -6,9 +6,15 @@ has a duration and a position, so it can be seeked and must be resumed; and the
 position has to be *persisted*, because the whole point of a podcast client is
 that closing it does not lose your place.
 
-Position is written to the library on a timer rather than on every tick. A
-LuaSettings flush is a file write, and doing one per second on a device with
-slow flash and a finite flash lifetime is antisocial for no benefit.
+Position is written to the library every 15 seconds of the episode played
+rather than on every tick. A library save is a file write, and doing one per
+second on a device with slow flash and a finite flash lifetime is antisocial
+for no benefit. Counting media time rather than ticks means a faster speed
+saves no less of the episode, and a paused one writes nothing.
+
+Every position here is media time, as the backend reports it, at any speed:
+the resume point, the scrubber, chapters, the transcript line and the ±30 s
+steps. Only "left" under the position is wall time (speed.lua).
 
 Under the position sits the scrubber (ui/scrubber.lua): tap the bar to jump
 there, hold it to type a time. Like the chapter buttons, it is only there when
@@ -25,6 +31,7 @@ local Chapters = require("feed.chapters")
 local DateTime = require("feed.datetime")
 local ScrubBar = require("ui/scrubber")
 local Scrub = require("scrub")
+local Speed = require("speed")
 local Transcript = require("feed.transcript")
 local TranscriptView = require("ui/transcript")
 
@@ -32,9 +39,10 @@ local NowPlaying = {}
 NowPlaying.__index = NowPlaying
 
 local POLL_INTERVAL = 1
---- How often the position is persisted while playing. Also written on close.
-local SAVE_INTERVAL = 15
 local SEEK_STEP = 30
+--- "« Chapter" within this many seconds of a chapter's start goes to the one
+-- before. Wall seconds, since it is about how long ago you heard it start.
+local CHAPTER_GRACE = 3
 --- How much of the line being spoken the screen shows.
 local CUE_BYTES = 280
 
@@ -45,7 +53,10 @@ function NowPlaying.new(opts)
         episode = opts.episode,
         dialog = nil,
         last_text = nil,
-        ticks_since_save = 0,
+        -- Media seconds at the last write (see Speed.save_due). Starts at the
+        -- beginning, not at the saved resume point: until the resume seek
+        -- lands the player is near 0, and that must not be written over it.
+        saved_elapsed = 0,
     }, NowPlaying)
 end
 
@@ -69,6 +80,8 @@ function NowPlaying:_status_text()
         else
             lines[#lines + 1] = position
         end
+        local speed = self:_speed_text(elapsed, duration)
+        if speed then lines[#lines + 1] = speed end
         if state == "paused" then lines[#lines + 1] = _("Paused") end
         local chapter = self:_chapter_text(elapsed)
         if chapter then lines[#lines + 1] = chapter end
@@ -76,6 +89,128 @@ function NowPlaying:_status_text()
         if cue then lines[#lines + 1] = "\n" .. cue end
     end
     return table.concat(lines, "\n")
+end
+
+--- "1.5× · 14:26 left" when playing faster or slower than 1×: the time left
+-- is what it takes at this speed, in wall time. Nothing at 1×, where the
+-- position line already says it.
+function NowPlaying:_speed_text(elapsed, duration)
+    local player = self.player
+    if not player:can_change_speed() or Speed.same(player.speed, 1) then return nil end
+    local label = Speed.label(player.speed)
+    local left = duration > 0 and Speed.remaining(elapsed, duration, player.speed)
+    if not left then return label end
+    return string.format(_("%s · %s left"), label, DateTime.format_duration(math.floor(left + 0.5)) or "0:00")
+end
+
+--- Sets the speed for what is playing, and remembers it for this show.
+function NowPlaying:_set_speed(rate)
+    rate = Speed.normalize(rate)
+    if not rate then return false end
+    local ok, err = self.player:set_speed(rate)
+    if not ok then
+        UIManager:show(InfoMessage:new{ text = tostring(err or _("Could not change the speed.")), timeout = 3 })
+        return false
+    end
+    if self.library:set_show_speed(self.episode.feed_url, rate) then self.library:save() end
+    self.last_text = nil
+    self:refresh()
+    return true
+end
+
+--- The speed chooser: every step, one tap each, then the show's way back to
+-- the default and a way to make this speed the default. Like the "Go to"
+-- dialog, now playing does not repaint over it while it is open.
+function NowPlaying:_choose_speed()
+    local dialog
+    local function done()
+        if self.speed_dialog then UIManager:close(self.speed_dialog) end
+        self.speed_dialog = nil
+        self.asking = nil
+        self.last_text = nil
+    end
+    local function pick(rate)
+        return function()
+            done()
+            if not self:_set_speed(rate) then self:refresh() end
+        end
+    end
+    local rows, row = {}, {}
+    for _, step in ipairs(Speed.STEPS) do
+        row[#row + 1] = { text = Speed.label(step), callback = pick(step) }
+        if #row == 5 then
+            rows[#rows + 1] = row
+            row = {}
+        end
+    end
+    if #row > 0 then rows[#rows + 1] = row end
+    local library, feed_url = self.library, self.episode.feed_url
+    local default = library:default_speed()
+    local current = self.player.speed
+    rows[#rows + 1] = {
+        {
+            text = string.format(_("Default (%s)"), Speed.label(default)),
+            callback = function()
+                done()
+                if library:set_show_speed(feed_url, nil) then library:save() end
+                self.player:set_speed(default)
+                self:refresh()
+            end,
+        },
+        {
+            text = string.format(_("Make %s the default"), Speed.label(current)),
+            enabled = not Speed.same(current, default),
+            callback = function()
+                done()
+                library:set_default_speed(current)
+                library:save()
+                self:refresh()
+            end,
+        },
+    }
+    local title = library:show_speed(feed_url)
+        and string.format(_("Speed: %s for this show"), Speed.label(current))
+        or string.format(_("Speed: %s"), Speed.label(current))
+    dialog = ButtonDialog:new{
+        title = title,
+        title_align = "center",
+        buttons = rows,
+        -- A tap outside closes it without a choice; repaint again then.
+        tap_close_callback = function()
+            self.speed_dialog = nil
+            self.asking = nil
+            self.last_text = nil
+            self:refresh()
+        end,
+    }
+    self.speed_dialog = dialog
+    self.asking = true
+    UIManager:show(dialog)
+    return dialog
+end
+
+--- The −, current and + speed buttons, or nil where the backend cannot change
+-- the speed (GStreamer, ALSA) or for a stream.
+function NowPlaying:_speed_buttons()
+    local player = self.player
+    if not player:can_change_speed() then return nil end
+    local rate = player.speed
+    return {
+        {
+            text = _("Speed −"),
+            enabled = Speed.step(rate, -1) < rate - 1e-6,
+            callback = function() self:_set_speed(Speed.step(self.player.speed, -1)) end,
+        },
+        {
+            text = Speed.label(rate),
+            callback = function() self:_choose_speed() end,
+        },
+        {
+            text = _("Speed +"),
+            enabled = Speed.step(rate, 1) > rate + 1e-6,
+            callback = function() self:_set_speed(Speed.step(self.player.speed, 1)) end,
+        },
+    }
 end
 
 --- The episode's length in seconds, or nil. The player's own duration beats
@@ -212,17 +347,25 @@ function NowPlaying:_seek_to(seconds)
     self:_after_seek(ok, err)
 end
 
+--- CHAPTER_GRACE in media seconds: at 2× three seconds heard is six of the
+-- episode.
+function NowPlaying:_chapter_grace()
+    local rate = self.player:can_change_speed() and self.player.speed or 1
+    return Speed.media_seconds(CHAPTER_GRACE, rate)
+end
+
 function NowPlaying:_chapter_buttons()
     if not self.chapters or not self:_can_seek() then return nil end
     local elapsed = tonumber(self.player.status.elapsed) or 0
-    local previous = Chapters.previous_start(self.chapters, elapsed)
+    local previous = Chapters.previous_start(self.chapters, elapsed, self:_chapter_grace())
     local following = Chapters.next_start(self.chapters, elapsed)
     return {
         {
             text = _("« Chapter"),
             enabled = previous ~= nil,
             callback = function()
-                local target = Chapters.previous_start(self.chapters, tonumber(self.player.status.elapsed) or 0)
+                local target = Chapters.previous_start(self.chapters,
+                    tonumber(self.player.status.elapsed) or 0, self:_chapter_grace())
                 if target then self:_seek_to(target) end
             end,
         },
@@ -303,7 +446,7 @@ end
 
 function NowPlaying:_transport_buttons()
     local player = self.player
-    return {
+    local rows = {
         {
             {
                 text = string.format(_("− %ds"), SEEK_STEP),
@@ -369,6 +512,9 @@ function NowPlaying:_transport_buttons()
             },
         },
     }
+    local speed_row = self:_speed_buttons()
+    if speed_row then table.insert(rows, 3, speed_row) end
+    return rows
 end
 
 function NowPlaying:_save_position()
@@ -379,6 +525,7 @@ function NowPlaying:_save_position()
     if not elapsed or elapsed <= 0 then return end
     self.library:set_position(self.episode, elapsed)
     self.library:save()
+    self.saved_elapsed = elapsed
 end
 
 --- The dialog: the status text, the scrubber where it can work, the buttons.
@@ -419,9 +566,7 @@ function NowPlaying:_schedule_poll()
         local state = self.player:tick()
         self:refresh()
 
-        self.ticks_since_save = self.ticks_since_save + POLL_INTERVAL
-        if self.ticks_since_save >= SAVE_INTERVAL then
-            self.ticks_since_save = 0
+        if Speed.save_due(self.saved_elapsed, self.player.status.elapsed) then
             self:_save_position()
         end
 
@@ -445,6 +590,11 @@ end
 function NowPlaying:close()
     if self.time_dialog and self.asking then
         UIManager:close(self.time_dialog)
+        self.asking = nil
+    end
+    if self.speed_dialog then
+        UIManager:close(self.speed_dialog)
+        self.speed_dialog = nil
         self.asking = nil
     end
     if self._poll then

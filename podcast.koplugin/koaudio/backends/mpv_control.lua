@@ -62,6 +62,8 @@ local function write_status()
     local tmp = status_path .. ".tmp"
     local f = io.open(tmp, "w")
     if not f then return end
+    -- The playback rate. `elapsed` above is media time whatever it is.
+    lines[#lines + 1] = string.format("speed=%.3f", mp.get_property_number("speed") or 1)
     f:write(table.concat(lines, "\n"), "\n")
     f:close()
     os.rename(tmp, status_path)
@@ -85,6 +87,9 @@ local function apply(verb, arg)
     elseif verb == "seek_to" then
         local n = tonumber(arg)
         if n then mp.commandv("seek", tostring(n), "absolute") end
+    elseif verb == "speed" then
+        local n = tonumber(arg)
+        if n and n >= 0.25 and n <= 4 then mp.set_property_number("speed", n) end
     elseif verb == "loadfile" and arg and arg ~= "" then
         mp.commandv("loadfile", arg, "replace")
     end

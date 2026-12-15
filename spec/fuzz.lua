@@ -30,6 +30,14 @@ app or a hand-edited file wrote.
              durations and chapter lists: positions are finite, inside the
              episode and never its very end, a snap lands on a chapter start
              near the tap, and chapter marks are sorted, inside and capped
+  speed      playback speed: typed rates (mutated "1.5x", "150%"...), saved
+             speeds of any Lua value per show and as the default, through
+             random changes, redirects and a save and reload (some mutated as
+             text), and the media/wall-time arithmetic, including a poll loop
+             at random rates with pauses, seeks and junk positions: a rate is
+             always a 0.05 step in [0.8, 2], a label reads back as its rate,
+             nothing ever raises, and the saved position is never a zero, a
+             junk value, or more than 15 s of the episode behind
   search     podcast-directory answers (iTunes Search API JSON) mutated and
              built at random with odd field types, and search terms of any
              bytes: never raises, only clean http(s) feed URLs a subscription
@@ -64,6 +72,8 @@ local Opml = require("feed.opml")
 local Parser = require("feed.parser")
 local Retention = require("retention")
 local Scrub = require("scrub")
+local Speed = require("speed")
+local Player = require("koaudio.player")
 local Transcript = require("feed.transcript")
 local Xml = require("feed.xml")
 
@@ -1077,6 +1087,183 @@ function targets.scrub(r)
     end
 end
 
+local SPEED_SEEDS = { "1.5", "1.5x", "1.5\195\151", "x2", "150%", " 0.8 ", ".9", "2", "1.25", "100 %", "1" }
+local SPEED_VALUES = { 1.5, 0.8, 2, 1.25, 0.79, 2.01, 0, -1, 0 / 0, math.huge, -math.huge, 1e300,
+    "1.5", "", true, false, {}, { 1.5 }, 1.1000000000000001, 1.9999999, 0.80000001 }
+
+--- A rate as this plugin keeps it: a 0.05 step in [MIN, MAX].
+local function check_rate(rate, what)
+    check(type(rate) == "number" and finite(rate), what .. ": not a number: " .. tostring(rate))
+    check(rate >= Speed.MIN - 1e-9 and rate <= Speed.MAX + 1e-9, what .. ": out of range: " .. rate)
+    check(math.abs(rate * 20 - math.floor(rate * 20 + 0.5)) < 1e-6, what .. ": not a 0.05 step: " .. rate)
+end
+
+local function odd_speed(r)
+    if r.chance(0.5) then return r.pick(SPEED_VALUES) end
+    if r.chance(0.5) then return r.next() * 3 end
+    return r.pick(Speed.STEPS)
+end
+
+function targets.speed(r)
+    -- Typed rates.
+    local text = mutate(r, r.pick(SPEED_SEEDS), true)
+    if r.chance(0.05) then text = r.pick(SPEED_SEEDS):rep(r.int(2, 5000)) end
+    local rate, err = Speed.parse(text)
+    if rate then
+        check_rate(rate, "parse(" .. text .. ")")
+        check(err == nil, "a rate and an error")
+        check(Speed.parse(Speed.label(rate)) == rate, "label " .. Speed.label(rate) .. " does not read back")
+    else
+        check(type(err) == "string", "no reason for refusing " .. text)
+    end
+    local value = odd_speed(r)
+    local normalized = Speed.normalize(value)
+    if normalized then check_rate(normalized, "normalize") end
+    local clamped = Player.normalize_speed(value)
+    check(clamped == nil or (clamped >= Player.SPEED_MIN and clamped <= Player.SPEED_MAX),
+        "the Player kept a rate out of its range")
+
+    -- Saved speeds: corrupt values, random changes, a redirect, a reload.
+    local library = setmetatable({
+        path = "/nonexistent", download_dir = "/fuzz/podcasts",
+        data = { subscriptions = {}, episode_state = {}, episodes_by_feed = {} },
+    }, Library)
+    local feeds = {}
+    for index = 1, r.int(0, 6) do
+        feeds[index] = "http://f" .. index .. ".example/rss"
+        library:subscribe(feeds[index], { title = "Show " .. index })
+        if r.chance(0.6) then library:find(feeds[index]).speed = odd_speed(r) end
+    end
+    if r.chance(0.5) then
+        library.data.settings = r.chance(0.2) and odd_speed(r) or { playback = r.chance(0.2) and odd_speed(r)
+            or { speed = odd_speed(r) } }
+    end
+    local function check_library(lib)
+        check_rate(lib:default_speed(), "default")
+        for _, url in ipairs(feeds) do
+            check_rate(lib:speed_for(url), "speed_for")
+            local own = lib:show_speed(url)
+            if own then check_rate(own, "show_speed") end
+        end
+        check_rate(lib:speed_for("http://not-subscribed.example/"), "speed_for an unknown feed")
+    end
+    check_library(library)
+    for _ = 1, r.int(0, 12) do
+        local choice = r.int(1, 4)
+        local url = #feeds > 0 and r.pick(feeds) or "http://none.example/"
+        if choice == 1 then
+            local wanted = r.chance(0.2) and nil or odd_speed(r)
+            local ok = library:set_show_speed(url, wanted)
+            if ok and wanted ~= nil then
+                check(library:show_speed(url) == Speed.normalize(wanted), "set_show_speed kept something else")
+            elseif ok then
+                check(library:show_speed(url) == nil, "forgetting a show's speed kept it")
+            end
+        elseif choice == 2 then
+            local wanted = odd_speed(r)
+            local before = library:default_speed()
+            local set = library:set_default_speed(wanted)
+            check(library:default_speed() == (set or before), "set_default_speed kept something else")
+        elseif choice == 3 and #feeds > 0 then
+            local before = library:show_speed(url)
+            local to = url .. "?moved"
+            library:rename_feed(url, to)
+            for index, feed in ipairs(feeds) do if feed == url then feeds[index] = to end end
+            check(library:show_speed(to) == before, "a redirect lost the show's speed")
+        else
+            library:unsubscribe(url)
+            check(library:show_speed(url) == nil, "an unsubscribed show kept a speed")
+        end
+        check_library(library)
+    end
+    local text = "return " .. Library.serialize(library.data)
+    local reread = setmetatable({ path = "/nonexistent", download_dir = "/fuzz/podcasts",
+        data = { subscriptions = {}, episode_state = {}, episodes_by_feed = {} } }, Library)
+    if r.chance(0.3) then
+        local data = load_text(mutate(r, text, true))
+        if data and type(data.subscriptions) == "table" then
+            local clean = true
+            for _, subscription in pairs(data.subscriptions) do
+                if type(subscription) ~= "table" then clean = false end
+            end
+            if clean then
+                reread.data.subscriptions = data.subscriptions
+                reread.data.settings = data.settings
+                check_library(reread)
+            end
+        end
+    else
+        local data = assert(load_text(text), "the library did not read back")
+        reread.data.subscriptions, reread.data.settings = data.subscriptions, data.settings
+        check(reread:default_speed() == library:default_speed(), "the default changed in a reload")
+        for _, url in ipairs(feeds) do
+            check(reread:speed_for(url) == library:speed_for(url), "a show's speed changed in a reload")
+        end
+    end
+
+    -- Media and wall time.
+    local media = r.chance(0.9) and r.next() * 20000 or r.pick({ 0 / 0, math.huge, -5, 0 })
+    local any_rate = odd_speed(r)
+    local wall = Speed.wall_seconds(media, any_rate)
+    if finite(media) and media == media then
+        check(finite(wall), "wall time not finite")
+        check(math.abs(Speed.media_seconds(wall, any_rate) - media) < 1e-6 * math.max(1, math.abs(media)),
+            "media -> wall -> media drifted")
+    else
+        check(wall == nil, "wall time for a junk position")
+    end
+    local duration = r.chance(0.8) and r.int(1, 20000) or r.pick({ 0, -1, 0 / 0, math.huge, "3600", "x" })
+    local left = Speed.remaining(media, duration, any_rate)
+    if left ~= nil then
+        check(finite(left) and left >= 0, "time left not a finite, positive number")
+        check(left <= tonumber(duration) / Speed.MIN + 1e-6, "more time left than the episode at the slowest")
+    end
+    local step_from = odd_speed(r)
+    local up, down = Speed.step(step_from, 1), Speed.step(step_from, -1)
+    check_rate(up, "step up")
+    check_rate(down, "step down")
+    local base = Speed.normalize(step_from) or Speed.DEFAULT
+    check(up >= base - 1e-9 and down <= base + 1e-9, "a step went the wrong way")
+
+    -- A poll loop: one tick a wall second, at random rates, with pauses,
+    -- seeks and a backend that sometimes reports junk.
+    local position, saved = 0, 0
+    local rate_now = r.pick(Speed.STEPS)
+    local paused, saved_while_paused = false, 0
+    for _ = 1, r.int(1, 400) do
+        local event = r.int(1, 20)
+        if event == 1 then
+            paused = not paused
+            saved_while_paused = 0
+        elseif event == 2 then
+            rate_now = r.pick(Speed.STEPS)
+        elseif event == 3 then
+            position = r.next() * 7200
+            saved_while_paused = 0
+        end
+        if not paused then position = position + rate_now end
+        local reported, good
+        if r.chance(0.05) then
+            reported = r.pick({ "0", 0, "", "x", 0 / 0, -3, nil, math.huge, "nan" })
+        else
+            reported, good = tostring(math.floor(position)), true
+        end
+        if Speed.save_due(saved, reported) then
+            local value = tonumber(reported)
+            check(finite(value) and value > 0, "saved a junk position: " .. tostring(reported))
+            saved = value
+            if paused then saved_while_paused = saved_while_paused + 1 end
+        end
+        check(saved_while_paused <= 1, "a paused episode saved more than once")
+        -- After a true report, what is unsaved is under the interval, plus
+        -- the second the report floors away: in media time, at any rate.
+        if good and position >= 1 then
+            check(math.abs(position - saved) < Speed.SAVE_EVERY + 1,
+                string.format("%.1f s of the episode unsaved", position - saved))
+        end
+    end
+end
+
 local SEARCH_SEEDS = {
     [==[{"resultCount":3,"results":[{"wrapperType":"track","kind":"podcast","collectionId":290783428,
 "artistName":"NPR","collectionName":"Planet Money","trackName":"Planet Money",
@@ -1188,7 +1375,7 @@ end
 Fuzz.targets = targets
 
 local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
-    "scrub", "search" }
+    "scrub", "speed", "search" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

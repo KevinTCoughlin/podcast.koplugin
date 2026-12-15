@@ -14,6 +14,9 @@ and debugged on a desktop.
     bin/kopod play 1 1 --seconds 20
     bin/kopod resume 1 1
     bin/kopod play 1 1 --from 23:45     (or 45 for minutes, or 50%)
+    bin/kopod play 1 1 --speed 1.5      (or 150%; else the show's, else the default)
+    bin/kopod speed 1 1.5               (or "default"; no rate shows it)
+    bin/kopod speed --default 1.2
     bin/kopod import subscriptions.opml
     bin/kopod export podcasts.opml
     bin/kopod retention --on --keep 3 --played-days 7
@@ -49,6 +52,7 @@ local Parser = require("feed.parser")
 local Queue = require("queue")
 local Retention = require("retention")
 local Scrub = require("scrub")
+local Speed = require("speed")
 local Transcript = require("feed.transcript")
 local koaudio = require("koaudio")
 
@@ -151,11 +155,18 @@ end
 --- Plays a local file or a stream URL, tracking position so it can be resumed.
 -- `start_at` seeks once playback is actually running; seeking before the
 -- backend has opened the file is silently dropped.
-local function play_item(item, episode, start_at)
+local function play_item(item, episode, start_at, speed)
     local player = koaudio.Player.new{ volume = tonumber(flags.volume) or 60 }
     if not player:is_usable() then die(player:unavailable_reason()) end
     print("backend: " .. tostring(player.backend_name))
     print("playing: " .. tostring(item.title))
+    if speed and not Speed.same(speed, 1) then
+        if player:set_speed(speed) then
+            print("speed: " .. Speed.label(speed))
+        else
+            print("speed: 1× (" .. tostring(player.backend_name) .. " cannot change speed)")
+        end
+    end
 
     local last
     player:subscribe(function(state, status)
@@ -355,11 +366,48 @@ elseif command == "play" or command == "resume" then
         start_at = seconds or die("--from: " .. tostring(err))
     end
 
+    -- --speed for this run only; otherwise the show's own, else the default.
+    local speed = library:speed_for(episode.feed_url)
+    if flags.speed then
+        local rate, err = Speed.parse(tostring(flags.speed))
+        speed = rate or die("--speed: " .. tostring(err))
+    end
+
+    -- --seconds is how long to listen, in wall time; positions are media time.
     play_item({
         url = source,
         title = episode.title,
         kind = "file",
-    }, episode, start_at)
+    }, episode, start_at, speed)
+
+elseif command == "speed" then
+    -- No arguments: the default and every show's own. "speed N R" remembers R
+    -- for show N, "speed N default" forgets it; --default R sets the default.
+    if flags.default then
+        local rate, err = Speed.parse(tostring(flags.default))
+        library:set_default_speed(rate or die("--default: " .. tostring(err)))
+        library:save()
+    end
+    if positional[2] then
+        local subscription = subscription_at(positional[2])
+        local wanted = positional[3]
+        if wanted == "default" then
+            library:set_show_speed(subscription.url, nil)
+        elseif wanted then
+            local rate, err = Speed.parse(wanted)
+            library:set_show_speed(subscription.url, rate or die(tostring(err)))
+        end
+        library:save()
+        local own = library:show_speed(subscription.url)
+        print(string.format("%s: %s%s", subscription.title, Speed.label(library:speed_for(subscription.url)),
+            own and "" or " (default)"))
+    else
+        print("default: " .. Speed.label(library:default_speed()))
+        for index, subscription in ipairs(library:subscriptions()) do
+            local own = library:show_speed(subscription.url)
+            if own then print(string.format("%3d. %s: %s", index, subscription.title, Speed.label(own))) end
+        end
+    end
 
 elseif command == "import" then
     -- No fetching: each new show keeps the OPML title until `kopod refresh`.
@@ -615,10 +663,11 @@ elseif command == "parse" then
 
 else
     print("usage: kopod <add|search|remove|list|refresh|episodes|download|play|resume|import|export|"
-        .. "retention|clean|transcript|autorefresh|new|queue|chapters|parse> [args]")
+        .. "retention|clean|transcript|autorefresh|new|queue|chapters|speed|parse> [args]")
     print("flags: --limit N --seconds N --volume 0-100 --transport curl|koreader")
     print("       retention: --on --off --keep N --played-days N|never; clean: --dry-run;")
-    print("       transcript, chapters: --at SECONDS; play, resume: --from 1:02:03|45|50%")
+    print("       transcript, chapters: --at SECONDS; play, resume: --from 1:02:03|45|50% --speed 1.5")
+    print("       speed: [N [RATE|default]] --default RATE")
     print("       search: --limit N --subscribe N")
     print("       autorefresh: --on --off --every HOURS --per-show N; autorefresh run [--force]")
     os.exit(command and 1 or 0)

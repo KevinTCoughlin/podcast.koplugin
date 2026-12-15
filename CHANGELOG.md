@@ -143,14 +143,40 @@
   buttons stay. Like the chapter buttons, the bar is left out where the
   backend cannot seek (ALSA), for a stream, and while the length is unknown.
   `kopod play` and `kopod resume` take `--from` in the same forms.
+- Playback speed, 0.8× to 2× with the pitch kept (`speed.lua`). Now playing
+  has Speed − and Speed + (0.1× steps) and a button showing the speed that
+  opens every step, "Default (1×)" and "Make 1.5× the default"; away from 1×
+  it shows the time left at that speed. Each show remembers its speed, on its
+  subscription, so it follows a permanent redirect and goes with an
+  unsubscribe; other shows play at Tools → Podcasts → Default playback speed.
+  An episode starts at its speed rather than switching after a second at 1×.
+  A saved speed that is not a number between 0.8 and 2 reads as unset. The
+  control is shown only where the backend can change speed (mpv today), never
+  for a stream. `kopod play --speed 1.5` (or `150%`) for one run, and
+  `kopod speed` to see or set a show's speed and the default.
+- `koaudio` (changed here first; see "Not yet"): a `speed` capability.
+  `Player:set_speed(rate)` (clamped to 0.25–4, remembered for the next
+  `play()` like the volume, refused for a live stream and where the backend
+  does not declare `capabilities.speed`) and `Player:can_change_speed()`;
+  `play()` passes `opts.speed` to the backend, always 1 for a stream. mpv
+  starts at the rate with `--speed` and `--audio-pitch-correction=yes`, takes
+  a `speed` command and writes `speed=` to its status file; the null backend
+  records it. The GStreamer, ALSA and Android backends say why they do not
+  have it yet.
 - `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
   parser, OPML, transcripts, chapters (JSON and ID3), retention,
-  auto-refresh, the saved download queue, the scrubber and directory
-  search (`just fuzz`, or
+  auto-refresh, the saved download queue, the scrubber, playback speed and
+  directory search (`just fuzz`, or
   `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed
+- Now playing saves the position every 15 seconds of the episode played
+  rather than every 15 ticks of the clock, so a faster speed saves no less
+  of the episode, a paused episode no longer rewrites the library every 15
+  seconds, and a seek is saved at the next tick. "« Chapter" goes to the
+  chapter before within three seconds *heard* of a chapter's start, which is
+  4.5 s of the episode at 1.5×.
 - The Download button on an episode goes through the download queue's
   background runner instead of Trapper's modal subprocess. With the network
   up it puts the episode first and starts the run at once; offline it reads
@@ -218,3 +244,6 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
 ### Not yet
 - Only the mpv audio backend exists, so playback does not work on any e-reader.
   Everything else — subscribing, refreshing, downloading — does.
+- The `koaudio` playback-speed change was made in this copy. It has to land in
+  shoutkit.koplugin, where `koaudio` is authored, and be published from there
+  (`just publish-koaudio`) before the next `just vendor-koaudio` here.

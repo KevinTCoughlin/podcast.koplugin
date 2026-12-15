@@ -39,9 +39,16 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
 
 ## v0.3 — the things that make it usable daily
 
-- [ ] Playback speed. Needs resampling in the backend, so it is a `koaudio`
-      change, not a change here.
-- [ ] Sleep timer
+- [x] Playback speed, 0.8×–2× with pitch kept. A `koaudio` capability
+      (`capabilities.speed`, `Player:set_speed`), so the resampling stays in
+      the backend: mpv has it (`--speed`, `audio-pitch-correction`);
+      GStreamer has no control channel to send a rate on and ALSA takes
+      fixed-rate PCM, so neither shows the control; Android's
+      `setPlaybackParams` is noted in its stub for when that backend exists.
+      Per show, with a default; positions stay in media time
+- [ ] Sleep timer. Counts wall time, since you fall asleep in real minutes;
+      an "end of chapter" or "end of episode" option must divide the media
+      time left by the speed (`Speed.wall_seconds`)
 - [x] Retention: auto-delete played episodes, cap per-show storage. Off by
       default; keep the latest N per show, delete played after D days; never
       the playing episode, partly played only as the oldest past the cap, and

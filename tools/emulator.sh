@@ -70,6 +70,7 @@ smoke)
         cd "$KO_ROOT"
         timeout 120 env SDL_VIDEODRIVER=dummy KO_HOME="$KO_DATA" \
             PODCAST_SMOKE_OFFLINE="${PODCAST_SMOKE_OFFLINE:-0}" \
+            PODCAST_SMOKE_MPV_URL="${PODCAST_SMOKE_MPV_URL:-}" \
             ./reader.lua -d "$WORK_DIR/books" > "$LOG" 2>&1
     ) || true
 

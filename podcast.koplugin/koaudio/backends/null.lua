@@ -10,7 +10,7 @@ local NullBackend = {}
 NullBackend.__index = NullBackend
 
 NullBackend.name = "null"
-NullBackend.capabilities = { pause = true, seek = true, volume = true, metadata = false }
+NullBackend.capabilities = { pause = true, seek = true, volume = true, metadata = false, speed = true }
 
 function NullBackend.is_available() return true end
 
@@ -22,6 +22,7 @@ function NullBackend.new(opts)
         calls = {},
         running = false,
         volume = opts.volume or 70,
+        speed = 1,
     }, NullBackend)
 end
 
@@ -36,6 +37,7 @@ function NullBackend:play(item, opts)
     self.running = true
     self.item = item
     if opts and opts.volume then self.volume = opts.volume end
+    if opts and opts.speed then self.speed = opts.speed end
     return self:_record("play", item.url)
 end
 
@@ -52,6 +54,11 @@ function NullBackend:seek_to(n) return self:_record("seek_to", n) end
 function NullBackend:set_volume(level)
     self.volume = level
     return self:_record("volume", level)
+end
+
+function NullBackend:set_speed(rate)
+    self.speed = rate
+    return self:_record("speed", rate)
 end
 
 --- Returns the next scripted status, then repeats the last one forever.
