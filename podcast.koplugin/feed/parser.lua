@@ -96,12 +96,19 @@ end
 -- accepts "nan", "inf", "1e999" and "0x10", none of which a publisher means.
 local function whole_number(text)
     local digits = text and text:match("^%s*(%d+)%s*$")
-    return digits and tonumber(digits) or nil
+    if not digits then return nil end
+    local first = digits:find("[1-9]")
+    digits = first and digits:sub(first) or "0"
+    -- Past 15 digits a number is no longer exact, and past about 300 it is
+    -- infinite: length="9999…" showed as "inf MB".
+    if #digits > 15 then return nil end
+    return tonumber(digits)
 end
 
---- "p" for both "p" and "xhtml:p".
+--- "p" for both "p" and "xhtml:p". Anchored, so the scan is linear: the
+-- unanchored "[^:]*$" retried from every character of a long name.
 local function local_name(name)
-    return name:match("[^:]*$")
+    return name:match("^.*:(.*)$") or name
 end
 
 --- Elements whose text is prose, and may therefore carry markup: Atom's

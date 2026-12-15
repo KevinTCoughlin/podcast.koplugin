@@ -43,7 +43,9 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
 - [ ] Search by show name rather than pasting a feed URL
       ([Podcast Index](https://podcastindex.org/) is free and open; the iTunes
       Search API needs no key either)
-- [ ] OPML import and export, so moving in and out is not a trap
+- [x] OPML import and export, so moving in and out is not a trap. Import
+      picks a file with KOReader's file chooser and fetches nothing; nested
+      outlines, `xmlUrl`/`url`, entities, BOMs, UTF-16 and duplicates handled
 
 ## Later
 

@@ -102,6 +102,47 @@ local function parse_attributes(source)
     return attrs
 end
 
+--- Whether a quoted attribute value is still open at the end of `text`. Only
+-- a quote following "=" opens a value, so an apostrophe in an unquoted HTML
+-- attribute (`title=don't`) is not mistaken for one.
+local function value_left_open(text)
+    local position = 1
+    while true do
+        local _, quote_at, quote = text:find("=%s*([\"'])", position)
+        if not quote_at then return false end
+        local close = text:find(quote, quote_at + 1, true)
+        if not close then return true end
+        position = close + 1
+    end
+end
+
+--- Finds the ">" that ends the tag opening at `open_at`. A ">" inside a quoted
+-- attribute value does not: `text="Before > After"` is legal XML, and OPML
+-- titles do it. A value can never contain "<", so the search stops at the
+-- next one, and a quote that a broken document leaves open falls back to the
+-- first ">", which is what this parser always did. No stretch of the document
+-- is searched twice, so it stays linear.
+local function tag_end(document, open_at)
+    local first = document:find(">", open_at + 1, true)
+    if not first then return nil end
+    if not value_left_open(document:sub(open_at + 1, first - 1)) then return first end
+
+    local limit = document:find("<", open_at + 1, true) or (#document + 1)
+    local segment = document:sub(open_at + 1, limit - 1)
+    local position, stop = 1, first - open_at
+    while true do
+        if stop < position then
+            stop = segment:find(">", position, true)
+            if not stop then return first end
+        end
+        local _, quote_at, quote = segment:find("=%s*([\"'])", position)
+        if not quote_at or quote_at > stop then return open_at + stop end
+        local close = segment:find(quote, quote_at + 1, true)
+        if not close then return first end
+        position = close + 1
+    end
+end
+
 --- Returns an iterator over the document's events.
 function Xml.events(document)
     if type(document) ~= "string" then
@@ -163,7 +204,7 @@ function Xml.events(document)
                 position = stop and (stop + 2) or (length + 1)
 
             else
-                local stop = document:find(">", open_at + 1, true)
+                local stop = tag_end(document, open_at)
                 if not stop then
                     position = length + 1
                     return nil

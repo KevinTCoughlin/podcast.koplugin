@@ -7,6 +7,10 @@ default: check test
 test:
     luajit spec/run.lua
 
+# Fuzz the parsers, e.g. `just fuzz 100000 7 opml`; see spec/fuzz.lua
+fuzz *ARGS:
+    luajit tools/fuzz.lua {{ARGS}}
+
 # Syntax-check every Lua file
 check:
     #!/usr/bin/env bash
