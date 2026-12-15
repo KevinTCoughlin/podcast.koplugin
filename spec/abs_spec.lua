@@ -136,6 +136,35 @@ describe("Account: server addresses", function()
         end
     end)
 
+    it("judges a numeric host as the resolver reads it, not as it looks", function()
+        -- curl and inet_aton read "010" as octal and "0x08080808" as one
+        -- number: these are 8.0.0.1 and 8.8.8.8, not addresses on the LAN.
+        for _, address in ipairs({ "http://010.0.0.1", "http://0x08080808", "http://0xa000001",
+            "http://0x7f.0.0.1", "http://192.168.01.1", "http://10.0.0.1." }) do
+            assert_.nil_((Account.normalize_server(address)), address)
+        end
+        assert_.truthy(Account.normalize_server("http://10.0.0.1"))
+        assert_.truthy(Account.normalize_server("http://192.168.0.1"))
+        -- One number is an address too ("1234" is 0.0.4.210), so never a bare LAN name.
+        for _, address in ipairs({ "http://1234", "http://0xcafe", "http://2130706433" }) do
+            assert_.nil_((Account.normalize_server(address)), address)
+        end
+        -- A name with any label that is not a number is a name.
+        for _, address in ipairs({ "http://1password.lan", "http://0xcafe.local", "http://10.0.0.1.lan" }) do
+            assert_.equal(address, (Account.normalize_server(address)), address)
+        end
+    end)
+
+    it("judges an IPv4-mapped IPv6 address as the IPv4 address", function()
+        for _, address in ipairs({ "http://[::ffff:192.168.1.10]:13378", "http://[::ffff:127.0.0.1]" }) do
+            assert_.equal(address, (Account.normalize_server(address)), address)
+        end
+        for _, address in ipairs({ "http://[::ffff:8.8.8.8]", "http://[::ffff:010.0.0.1]",
+            "http://[::ffff:0a00:1]", "http://[::10.0.0.1]" }) do
+            assert_.nil_((Account.normalize_server(address)), address)
+        end
+    end)
+
     it("guesses https for a public name and http for a local one", function()
         assert_.equal("https://abs.example.com", (Account.normalize_server("abs.example.com")))
         assert_.equal("http://192.168.1.10:13378", (Account.normalize_server("192.168.1.10:13378")))
@@ -471,7 +500,7 @@ local function capture_commands(answer, body)
         return { read = function() return text end, close = function() return true end }
     end
     os.execute = function(command)
-        if command:find("^umask 077") or command:find("^mkdir") then return real_execute(command) end
+        if command:find("^%(?umask 077") or command:find("^mkdir") then return real_execute(command) end
         snapshot(command)
         return 0
     end
@@ -509,6 +538,30 @@ describe("Http (curl): the request stays off the command line", function()
             assert_.contains(config.text, 'data-binary = "{\\"x\\":\\"pa\\\\\\"ss\\"}"')
             assert_.falsy(config.text:find("location", 1, true), "follows redirects")
         end)
+    end)
+
+    it("never writes a secret through a file or a link already at the path", function()
+        -- A file left there with a looser mode keeps that mode if it is
+        -- written into, and a link points the secret somewhere else.
+        local path = temp_path("left-over.curl")
+        local handle = io.open(path, "wb")
+        handle:write("old")
+        handle:close()
+        os.execute("chmod 644 '" .. path .. "'")
+        assert_.truthy(Http.write_private(path, "secret-1"))
+        assert_.equal("600", mode_of(path))
+        assert_.equal("secret-1", read(path))
+
+        local elsewhere = temp_path("elsewhere")
+        handle = io.open(elsewhere, "wb")
+        handle:write("untouched")
+        handle:close()
+        local link = temp_path("link.curl")
+        os.execute("ln -s '" .. elsewhere .. "' '" .. link .. "'")
+        assert_.truthy(Http.write_private(link, "secret-2"))
+        assert_.equal("untouched", read(elsewhere), "wrote through the link")
+        assert_.equal("secret-2", read(link))
+        assert_.equal("600", mode_of(link))
     end)
 
     it("refuses a header that could start another", function()

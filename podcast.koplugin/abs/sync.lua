@@ -164,7 +164,9 @@ function Sync:flush(reason, on_done)
         return { results = results, account = client.changed and client.account.data or nil }
     end
 
-    local running = { reason = reason, on_done = on_done }
+    -- What the account was when the child started: its tokens are only
+    -- taken back if the account here is still that one (Source:adopt).
+    local running = { reason = reason, on_done = on_done, account = account:copy().data }
     self.running = running
     local job, err = self.run(task, function(ok, result)
         self:_finish(running, ok, result)
@@ -184,7 +186,7 @@ function Sync:_finish(running, ok, result)
     self.running = nil
     local summary
     if ok and type(result) == "table" then
-        if type(result.account) == "table" then self.source:adopt(result.account) end
+        if type(result.account) == "table" then self.source:adopt(result.account, running.account) end
         summary = Progress.apply_results(self.library, result.results, self.skip)
         self.library:save()
     else

@@ -50,8 +50,20 @@ end
 -- is created empty under umask 077 first and then filled, so it is never
 -- readable by anyone else, not even for a moment. Returns true, or false.
 -- (On a FAT partition, as a Kobo's user storage is, there are no modes.)
+--
+-- Whatever is already at `path` is removed first and the new file is made
+-- with noclobber (O_EXCL), so a file left there with a looser mode, or put
+-- there by someone else, is never written into, and a link there is never
+-- followed. Another user's file in a shared /tmp cannot be removed, and then
+-- this fails rather than write into it. What is there afterwards must be a
+-- plain file, not a link or a pipe raced in between the two: noclobber still
+-- opens one of those, and io.open would follow it.
 function Http.write_private(path, text)
-    os.execute("umask 077 && : > " .. shell_escape(path) .. " 2>/dev/null")
+    local quoted = shell_escape(path)
+    local made = os.execute("(umask 077 && rm -f -- " .. quoted .. " && set -C && : > " .. quoted
+        .. " && [ -f " .. quoted .. " ] && [ ! -L " .. quoted .. " ]) 2>/dev/null")
+    -- 0 from LuaJIT and Lua 5.1 (KOReader's), true from 5.2 and later.
+    if made ~= true and made ~= 0 then return false end
     local handle = io.open(path, "wb")
     if not handle then return false end
     local ok = handle:write(text)
@@ -126,8 +138,12 @@ function Curl:request(spec)
     if not Http.write_private(config_path, table.concat(lines, "\n") .. "\n") then
         return nil, nil, "cannot write a private file in " .. Http.private_dir()
     end
-    -- The body file is made private before curl writes into it.
-    Http.write_private(out_path, "")
+    -- The body file is made private before curl writes into it; if it cannot
+    -- be, curl must not write the reply (tokens, after a sign-in) anywhere else.
+    if not Http.write_private(out_path, "") then
+        os.remove(config_path)
+        return nil, nil, "cannot write a private file in " .. Http.private_dir()
+    end
 
     local pipe = io.popen("curl -K " .. shell_escape(config_path) .. " 2>/dev/null; echo \" $?\"")
     local written = pipe and pipe:read("*a") or ""
