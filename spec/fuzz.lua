@@ -25,6 +25,11 @@ app or a hand-edited file wrote.
              retry): entries stay well formed, unique, within the caps, with
              "failed" exactly when the count reached the cap, and the queue
              reads back from the library file unchanged
+  scrub      the now-playing scrubber: typed times (mutated clock times,
+             minutes and percentages) and taps at any fraction, against odd
+             durations and chapter lists: positions are finite, inside the
+             episode and never its very end, a snap lands on a chapter start
+             near the tap, and chapter marks are sorted, inside and capped
   autorefresh mutated feeds and corrupt saved state (seen markers, new-episode
              lists) through a refresh: lists stay within the per-show cap,
              hold only well-formed episodes of subscribed shows, never repeat
@@ -52,6 +57,7 @@ local Queue = require("queue")
 local Opml = require("feed.opml")
 local Parser = require("feed.parser")
 local Retention = require("retention")
+local Scrub = require("scrub")
 local Transcript = require("feed.transcript")
 local Xml = require("feed.xml")
 
@@ -991,9 +997,84 @@ function targets.queue(r)
     end
 end
 
+local TIME_SEEDS = { "1:02:03", "62:03", "45", "4.5", "50%", " 2:03 ", "0", "100 %", "0:00:00.5", "12" }
+
+function targets.scrub(r)
+    local durations = { 3600, 1, 0.5, 0, -1, 0 / 0, math.huge, 1e12, "3600", nil, 59.9 }
+    local duration = r.chance(0.8) and r.int(1, 20000) + r.next() or durations[r.int(1, #durations)]
+    local usable = Scrub.usable_duration(duration)
+
+    -- A chapter list as the plugin keeps it, or something odd.
+    local chapters
+    if r.chance(0.7) then
+        local raw = {}
+        for index = 1, r.int(0, 300) do
+            raw[index] = { start = r.chance(0.9) and r.next() * (usable or 3600) * 1.2
+                or r.pick({ 0, -5, 0 / 0, math.huge, 1e9 }), title = "c" .. index }
+        end
+        chapters = Chapters.normalize(raw)
+    elseif r.chance(0.3) then
+        chapters = { { start = 0 / 0 }, { start = "x" }, {}, { start = -1 }, { start = math.huge } }
+    end
+
+    local function inside(seconds)
+        check(finite(seconds), "not finite: " .. tostring(seconds))
+        check(seconds >= 0, "before the start: " .. seconds)
+        if usable then check(seconds <= math.max(0, usable - 1), "past the last second: " .. seconds) end
+    end
+
+    for _ = 1, 8 do
+        local fraction = r.chance(0.9) and r.next() * 1.4 - 0.2 or r.pick({ 0 / 0, math.huge, -math.huge, "0.5" })
+        local target = Scrub.target(fraction, duration, chapters)
+        if not usable or type(fraction) ~= "number" or fraction ~= fraction
+            or fraction == math.huge or fraction == -math.huge then
+            check(target == nil, "a target with no usable duration or fraction")
+        else
+            check(target ~= nil, "no target for a usable tap")
+            inside(target)
+            local raw = math.max(0, math.min(1, fraction)) * usable
+            if math.abs(target - math.min(raw, math.max(0, usable - 1))) > 1e-9 then
+                -- Snapped: onto a chapter start, within the snap distance.
+                -- (A start in the last second is kept off the very end.)
+                local snapped_to
+                for _, chapter in ipairs(type(chapters) == "table" and chapters or {}) do
+                    local start = chapter.start
+                    if type(start) == "number" and start <= usable
+                        and math.min(start, math.max(0, usable - 1)) == target
+                        and (not snapped_to or math.abs(start - raw) < math.abs(snapped_to - raw)) then
+                        snapped_to = start
+                    end
+                end
+                check(snapped_to, "moved the tap somewhere that is not a chapter start")
+                check(math.abs(snapped_to - raw) <= Scrub.SNAP_FRACTION * usable + 1e-9, "snapped too far")
+            end
+        end
+        local fill = Scrub.fraction(target or fraction, duration)
+        check(finite(fill) and fill >= 0 and fill <= 1, "fill out of [0, 1]")
+    end
+
+    local ticks = Scrub.ticks(chapters, duration)
+    check(#ticks <= Scrub.MAX_TICKS, "too many chapter marks")
+    for index, tick in ipairs(ticks) do
+        check(finite(tick) and tick > 0 and usable and tick < usable, "a mark outside the episode")
+        check(index == 1 or tick >= ticks[index - 1], "marks out of order")
+    end
+
+    local text = mutate(r, r.pick(TIME_SEEDS), true)
+    if r.chance(0.05) then text = r.pick(TIME_SEEDS):rep(r.int(2, 5000)) end
+    local seconds, err = Scrub.parse_time(text, duration)
+    if seconds then
+        inside(seconds)
+        check(err == nil, "a time and an error")
+    else
+        check(type(err) == "string", "no reason for refusing " .. text)
+    end
+end
+
 Fuzz.targets = targets
 
-local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue" }
+local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
+    "scrub" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

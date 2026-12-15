@@ -879,7 +879,7 @@ UIManager:scheduleIn(1, function()
         assert(ok, err)
     end)
 
-    step("now playing shows the chapter and seeks between chapters", function()
+    step("now playing shows the chapter, seeks between chapters, and scrubs", function()
         local Chapters = require("feed.chapters")
         local DataStorage = require("datastorage")
         local stem = DataStorage:getDataDir() .. "/podcasts/smoke-chapters"
@@ -918,6 +918,77 @@ UIManager:scheduleIn(1, function()
         assert(calls[before + 2].arg == 120, "previous chapter did not go to this chapter's start")
         screen:close()
 
+        -- The scrubber: a bar under the position, chapter starts marked on it.
+        player.status.elapsed = "130"
+        local scrubbed = NowPlaying.new{ player = player, library = library, episode = episode }
+        scrubbed:show()
+        local bar = scrubbed.scrubber
+        assert(bar, "no scrubber on now playing")
+        assert(table.concat(bar.ticks, " ") == "120 900", "chapter marks: " .. table.concat(bar.ticks, " "))
+        assert(math.abs(bar.fraction - 130 / 1800) < 1e-9, "the bar is not filled to the position")
+        -- Painted for real, then tapped through the dialog the way the
+        -- reader delivers a tap, so the dialog's own tap handling is in play.
+        local Event = require("ui/event")
+        local Geom = require("ui/geometry")
+        local Screen = require("device").screen
+        scrubbed.dialog:paintTo(Screen.bb, 0, 0)
+        local dimen = bar.bar.dimen
+        assert(dimen and dimen.w > 0, "the bar was not laid out")
+        local function gesture(kind, fraction)
+            local inner = dimen.w - 2 * bar.bar.margin_h
+            return Event:new("Gesture", { ges = kind, time = require("ui/time").now(), pos = Geom:new{
+                x = math.floor(dimen.x + bar.bar.margin_h + fraction * inner + 0.5),
+                y = dimen.y + math.floor(dimen.h / 2), w = 0, h = 0 } })
+        end
+        local count = #calls
+        scrubbed.dialog:handleEvent(gesture("tap", 0.4))
+        assert(#calls == count + 1 and calls[#calls].verb == "seek_to", "a tap on the bar did not seek")
+        assert(math.abs(calls[#calls].arg - 720) <= 3, "the tap at 40% went to " .. tostring(calls[#calls].arg))
+        -- Near a chapter mark, the tap lands on the chapter's start.
+        scrubbed.dialog:handleEvent(gesture("tap", 905 / 1800))
+        assert(calls[#calls].arg == 900, "a tap by the mark went to " .. tostring(calls[#calls].arg))
+        assert(scrubbed.dialog, "tapping the bar closed now playing")
+
+        -- Holding asks for a time; now playing stops repainting over it.
+        local shown
+        local real_show = UIManager.show
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        local ok, err = pcall(function()
+            scrubbed.dialog:handleEvent(gesture("hold", 0.5))
+            local ask = scrubbed.time_dialog
+            assert(ask and scrubbed.asking, "holding the bar did not ask for a time")
+            local text_before = scrubbed.last_text
+            player.status.elapsed = "140"
+            scrubbed:refresh()
+            assert(scrubbed.last_text == text_before, "now playing repainted over the time dialog")
+            ask:setInputText("25:00")
+            ask.buttons[1][2].callback()
+            assert(calls[#calls].verb == "seek_to" and calls[#calls].arg == 1500,
+                "Go to 25:00 went to " .. tostring(calls[#calls].arg))
+            assert(not scrubbed.asking, "now playing still thinks it is asking")
+            scrubbed.dialog:handleEvent(gesture("hold", 0.5))
+            scrubbed.time_dialog:setInputText("2:00:00")
+            scrubbed.time_dialog.buttons[1][2].callback()
+            assert(shown and shown.text and shown.text:find("past the end", 1, true),
+                "no message for a time past the end")
+            UIManager:close(shown)
+        end)
+        UIManager.show = real_show
+        scrubbed:close()
+        assert(ok, err)
+
+        -- Without a known length there is nothing to scrub across.
+        local saved_duration, saved_episode_duration = player.status.duration, episode.duration
+        player.status.duration, episode.duration = nil, nil
+        local unknown = NowPlaying.new{ player = player, library = library, episode = episode }
+        unknown:show()
+        assert(unknown.scrubber == nil, "a scrubber with no duration")
+        unknown:close()
+        player.status.duration, episode.duration = saved_duration, saved_episode_duration
+
         -- A backend that cannot seek gets no chapter buttons, only the line.
         local real = player.backend.capabilities
         player.backend.capabilities = { pause = true, seek = false }
@@ -930,6 +1001,7 @@ UIManager:scheduleIn(1, function()
             end
         end
         assert(not found, "chapter buttons on a backend that cannot seek")
+        assert(still.scrubber == nil, "a scrubber on a backend that cannot seek")
         assert(still:_status_text():find("The interview", 1, true), "the chapter line went with the buttons")
         still:close()
         player.backend.capabilities = real

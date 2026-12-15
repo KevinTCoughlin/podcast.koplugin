@@ -122,10 +122,20 @@
   an ID3 tag is read frame header by frame header, skipping cover art and
   other frames without reading them, at most 2 MB in all. `kopod chapters`
   lists them.
+- A scrubber on now playing (`ui/scrubber.lua`, `scrub.lua`): a progress bar
+  under the position, with chapter starts marked on it. Tapping it seeks to
+  that point, and a tap within 1 % of the bar of a chapter mark lands on the
+  chapter's start; holding it opens a "Go to" dialog that takes `1:02:03`,
+  `62:03`, a bare number of minutes or a percentage. It never seeks to the
+  very end, says when a typed time is past it, and now playing stops
+  repainting while the dialog is open so it is not covered. The ±30 s
+  buttons stay. Like the chapter buttons, the bar is left out where the
+  backend cannot seek (ALSA), for a stream, and while the length is unknown.
+  `kopod play` and `kopod resume` take `--from` in the same forms.
 - `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
   parser, OPML, transcripts, chapters (JSON and ID3), retention,
-  auto-refresh and the saved download queue (`just fuzz`, or
+  auto-refresh, the saved download queue and the scrubber (`just fuzz`, or
   `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed

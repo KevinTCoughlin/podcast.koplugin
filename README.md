@@ -87,6 +87,19 @@ Guest: and that is the whole trick, really.
 playing shows the chapter you are in, and **« Chapter** / **Chapter »** jump
 between them where the audio backend can seek.
 
+**Scrubbing**: now playing has a bar under the position. Tap it to jump to
+that point; a tap within 1 % of a chapter mark lands on the chapter's start,
+since a finger on e-ink is not that precise. Hold it to type a time instead:
+`1:02:03`, `45` (minutes) or `50%`. The ±30 s buttons stay for fine steps.
+The bar is only there where the audio backend can seek and the episode's
+length is known, like the chapter buttons. A tap is one repaint, which is why
+this is a bar to tap rather than a slider to drag; it is the same shape as
+KOReader's own skim dialog.
+
+```console
+$ bin/kopod play 1 2 --from 23:45
+```
+
 ```console
 $ bin/kopod chapters 1 2
   1.     0:00  Cold open
@@ -154,6 +167,7 @@ podcast.koplugin/
     subscriptions.lua  the show list, add-by-URL, refresh-all
     episodes.lua       episode list, download and playback actions
     nowplaying.lua     transport, seek, chapters, position, transcript line
+    scrubber.lua       the tap-to-seek bar on now playing
     transcript.lua     the transcript in KOReader's TextViewer
     queue.lua          the download queue, with live progress
   feed/
@@ -169,6 +183,7 @@ podcast.koplugin/
   retention.lua      auto-delete: keep the latest N, delete played after D days
   autorefresh.lua    refresh on NetworkConnected; what is new since last time
   queue.lua          download queue: saved, reordered, run one at a time
+  scrub.lua          where a tap on the scrubber lands; typed "go to" times
   background.lua     subprocess work that neither blocks nor traps the UI
   koaudio/           ← vendored from shoutkit.koplugin (git subtree)
 ```
@@ -210,7 +225,7 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 323 unit tests, dependency-free runner
+just test              # 336 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
 just emulator-smoke    # load into real KOReader, assert 39 widget checks
@@ -221,11 +236,12 @@ just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 ```
 
 `just fuzz [iterations] [seed] [target]` mutates real-shaped feeds, OPML files,
-transcripts, chapters and ID3 tags, and checks properties (never raises, only http(s) feed URLs, export then
+transcripts, chapters, ID3 tags and typed times, and checks properties (never raises, only http(s) feed URLs, export then
 import gives the same list back, retention never deletes the playing episode,
 a download nobody has started in its first week, or anything outside the
 download folder, and deletes no more than the cap needs, auto-refresh keeps to its per-show
-cap and never lists an episode twice, a saved queue reads back well formed
+cap and never lists an episode twice, the scrubber only ever seeks inside the
+episode and snaps only onto a nearby chapter start, a saved queue reads back well formed
 and unchanged, an intact ID3 tag gives back exactly the chapters it was
 built with, no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.

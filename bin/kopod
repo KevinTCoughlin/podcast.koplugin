@@ -12,6 +12,7 @@ and debugged on a desktop.
     bin/kopod download 1 1
     bin/kopod play 1 1 --seconds 20
     bin/kopod resume 1 1
+    bin/kopod play 1 1 --from 23:45     (or 45 for minutes, or 50%)
     bin/kopod import subscriptions.opml
     bin/kopod export podcasts.opml
     bin/kopod retention --on --keep 3 --played-days 7
@@ -45,6 +46,7 @@ local Opml = require("feed.opml")
 local Parser = require("feed.parser")
 local Queue = require("queue")
 local Retention = require("retention")
+local Scrub = require("scrub")
 local Transcript = require("feed.transcript")
 local koaudio = require("koaudio")
 
@@ -323,6 +325,11 @@ elseif command == "play" or command == "resume" then
 
     -- `play` starts over; `resume` picks up where the saved position left off.
     local start_at = (command == "resume") and library:position(episode) or nil
+    -- --from takes what now playing's "Go to" dialog takes.
+    if flags.from then
+        local seconds, err = Scrub.parse_time(tostring(flags.from), episode.duration)
+        start_at = seconds or die("--from: " .. tostring(err))
+    end
 
     play_item({
         url = source,
@@ -587,7 +594,7 @@ else
         .. "retention|clean|transcript|autorefresh|new|queue|chapters|parse> [args]")
     print("flags: --limit N --seconds N --volume 0-100 --transport curl|koreader")
     print("       retention: --on --off --keep N --played-days N|never; clean: --dry-run;")
-    print("       transcript, chapters: --at SECONDS")
+    print("       transcript, chapters: --at SECONDS; play, resume: --from 1:02:03|45|50%")
     print("       autorefresh: --on --off --every HOURS --per-show N; autorefresh run [--force]")
     os.exit(command and 1 or 0)
 end
