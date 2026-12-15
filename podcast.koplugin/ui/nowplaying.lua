@@ -9,15 +9,22 @@ that closing it does not lose your place.
 Position is written to the library on a timer rather than on every tick. A
 LuaSettings flush is a file write, and doing one per second on a device with
 slow flash and a finite flash lifetime is antisocial for no benefit.
+
+Under the position sits the scrubber (ui/scrubber.lua): tap the bar to jump
+there, hold it to type a time. Like the chapter buttons, it is only there when
+the backend can seek and the episode's length is known.
 ]]
 
 local ButtonDialog = require("ui/widget/buttondialog")
 local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
 local UIManager = require("ui/uimanager")
 local _ = require("gettext")
 
 local Chapters = require("feed.chapters")
 local DateTime = require("feed.datetime")
+local ScrubBar = require("ui/scrubber")
+local Scrub = require("scrub")
 local Transcript = require("feed.transcript")
 local TranscriptView = require("ui/transcript")
 
@@ -53,9 +60,7 @@ function NowPlaying:_status_text()
         lines[#lines + 1] = _("Error: ") .. tostring(player.status.error or "?")
     else
         local elapsed = tonumber(player.status.elapsed) or 0
-        -- The player's own duration beats the feed's: publishers get the feed
-        -- value wrong often enough that trusting it misreports the position.
-        local duration = tonumber(player.status.duration) or self.episode.duration or 0
+        local duration = self:_duration() or 0
         local position = DateTime.format_duration(elapsed) or "0:00"
         if duration > 0 then
             lines[#lines + 1] = string.format("%s / %s",
@@ -71,6 +76,77 @@ function NowPlaying:_status_text()
         if cue then lines[#lines + 1] = "\n" .. cue end
     end
     return table.concat(lines, "\n")
+end
+
+--- The episode's length in seconds, or nil. The player's own duration beats
+-- the feed's: publishers get the feed value wrong often enough that trusting
+-- it misreports the position.
+function NowPlaying:_duration()
+    return Scrub.usable_duration(self.player.status.duration)
+        or Scrub.usable_duration(self.episode.duration)
+end
+
+--- The scrubber for a dialog `width` wide, or nil where it cannot work: a
+-- backend that cannot seek, a stream, or a length not known yet.
+function NowPlaying:_scrubber(width)
+    local duration = self:_duration()
+    if not duration or not self:_can_seek() then return nil end
+    return ScrubBar:new{
+        width = width,
+        fraction = Scrub.fraction(self.player.status.elapsed, duration),
+        ticks = Scrub.ticks(self.chapters, duration),
+        duration = duration,
+        on_tap = function(fraction) self:_scrub_to(fraction) end,
+        on_hold = function() self:_ask_time() end,
+    }
+end
+
+--- Seeks to where a tap at `fraction` of the bar means (see Scrub.target).
+function NowPlaying:_scrub_to(fraction)
+    local target = Scrub.target(fraction, self:_duration(), self.chapters)
+    if target then self:_seek_to(target) end
+    return target
+end
+
+--- Asks for a time to go to. The screen stops repainting while the dialog is
+-- up, since its repaint would put now playing back on top of it.
+function NowPlaying:_ask_time()
+    local dialog
+    local function done()
+        UIManager:close(dialog)
+        self.asking = nil
+        self.last_text = nil
+        self:refresh()
+    end
+    self.asking = true
+    dialog = InputDialog:new{
+        title = _("Go to"),
+        input_hint = _("1:02:03, 45 (minutes) or 50%"),
+        description = string.format(_("Episode length %s."),
+            DateTime.format_duration(self:_duration()) or "?"),
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = done },
+            {
+                text = _("Go"),
+                is_enter_default = true,
+                callback = function()
+                    local seconds, err = Scrub.parse_time(dialog:getInputText(), self:_duration())
+                    done()
+                    if seconds then
+                        self:_seek_to(seconds)
+                    else
+                        UIManager:show(InfoMessage:new{
+                            text = _("Could not go there: ") .. tostring(err), timeout = 3,
+                        })
+                    end
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+    self.time_dialog = dialog
+    return dialog
 end
 
 --- Loads the episode's kept transcript once. Only a timed one is followed on
@@ -305,31 +381,35 @@ function NowPlaying:_save_position()
     self.library:save()
 end
 
-function NowPlaying:show()
-    self:_load_transcript()
-    self:_load_chapters()
-    self.dialog = ButtonDialog:new{
-        title = self:_status_text(),
+--- The dialog: the status text, the scrubber where it can work, the buttons.
+function NowPlaying:_new_dialog(text)
+    local dialog = ButtonDialog:new{
+        title = text,
         title_align = "center",
         buttons = self:_buttons(),
     }
+    self.scrubber = self:_scrubber(dialog:getAddedWidgetAvailableWidth())
+    if self.scrubber then dialog:addWidget(self.scrubber) end
+    return dialog
+end
+
+function NowPlaying:show()
+    self:_load_transcript()
+    self:_load_chapters()
+    self.dialog = self:_new_dialog(self:_status_text())
     UIManager:show(self.dialog)
     self:_schedule_poll()
     return self
 end
 
 function NowPlaying:refresh()
-    if not self.dialog then return end
+    if not self.dialog or self.asking then return end
     local text = self:_status_text()
     if text == self.last_text then return end
     self.last_text = text
 
     UIManager:close(self.dialog)
-    self.dialog = ButtonDialog:new{
-        title = text,
-        title_align = "center",
-        buttons = self:_buttons(),
-    }
+    self.dialog = self:_new_dialog(text)
     UIManager:show(self.dialog)
 end
 
@@ -363,6 +443,10 @@ end
 
 --- Closes the widget and stops polling. Does *not* stop playback.
 function NowPlaying:close()
+    if self.time_dialog and self.asking then
+        UIManager:close(self.time_dialog)
+        self.asking = nil
+    end
     if self._poll then
         UIManager:unschedule(self._poll)
         self._poll = nil

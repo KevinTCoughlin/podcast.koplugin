@@ -24,7 +24,10 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
       leaves the partial file it resumes from
 - [x] `just emulator-smoke`: 19 checks inside a real KOReader build, including
       a live feed and a real download through KOReader's own luasec
-- [ ] A real scrubber rather than ±30 s buttons
+- [x] A real scrubber rather than ±30 s buttons: a bar under the position,
+      tap to jump there (snapping to a chapter mark within 1 %), hold to type
+      a time; chapter starts marked; only where the backend can seek. The
+      ±30 s buttons stay for fine steps
 - [x] Download queue and a "download on next connect" mode — an e-reader is
       usually offline when you decide you want an episode. One at a time in a
       background subprocess when the network comes up; saved with the
