@@ -492,6 +492,24 @@ local NASTY_PATHS = {
 }
 local ODD_VALUES = { 0 / 0, math.huge, -math.huge, -5, "12", "x", true, {}, 1e300 }
 
+--- A download's time as retention ranks it: finite, else 0.
+local function download_time(state)
+    local time = tonumber(state.downloaded_at)
+    if not time or time ~= time or time == math.huge or time == -math.huge then return 0 end
+    return time
+end
+
+--- Fresh, by retention's own definition, worked out independently: never
+-- started, downloaded less than FRESH_DAYS either side of now.
+local function fresh(state, now)
+    if state.played then return false end
+    local position = tonumber(state.position)
+    if position and position == position and position > 0 then return false end
+    local window = Retention.FRESH_DAYS * 86400
+    local time = download_time(state)
+    return math.abs(time - now) < window
+end
+
 function targets.retention(r)
     local library = setmetatable({
         download_dir = DOWNLOADS .. (r.chance(0.2) and "/" or ""),
@@ -523,7 +541,9 @@ function targets.retention(r)
             local state = {
                 path = path,
                 size = odd_or(r.int(0, 100) * 1048576),
-                downloaded_at = odd_or(now - r.int(0, 60) * 86400 - r.int(0, 3)),
+                -- A third within the fresh window, either side of now.
+                downloaded_at = odd_or(r.chance(0.3) and (now + r.int(-9, 9) * 86400 + r.int(-3, 3))
+                    or (now - r.int(0, 60) * 86400 - r.int(0, 3))),
                 played = r.chance(0.4) or (r.chance(0.05) and "yes" or nil),
                 played_at = r.chance(0.8) and odd_or(now - r.int(0, 30) * 86400) or nil,
                 position = r.chance(0.3) and odd_or(r.int(0, 4000)) or nil,
@@ -570,7 +590,10 @@ function targets.retention(r)
     local before = {}
     for url, states in pairs(library.data.episodes_by_feed) do
         before[url] = {}
-        for guid, state in pairs(states) do before[url][guid] = { path = state.path } end
+        for guid, state in pairs(states) do
+            before[url][guid] = { path = state.path, played = state.played, position = state.position,
+                downloaded_at = state.downloaded_at }
+        end
     end
 
     local removed = {}
@@ -598,12 +621,13 @@ function targets.retention(r)
     local keep = library:retention().keep_latest
     local grace = library:retention().played_days
     for url, states in pairs(library.data.episodes_by_feed) do
-        local survivors = {}
+        local survivors, by_cap = {}, {}
         for guid, state in pairs(states) do
             local was = before[url][guid].path
             if state.path then survivors[#survivors + 1] = { guid = guid, state = state } end
             if was and not state.path then
                 check(settings.enabled, "deleted while retention was off")
+                check(not fresh(before[url][guid], now), "deleted a fresh download nobody has started")
                 check(subscribed[url], "deleted from an unsubscribed show")
                 check(not (playing and playing.feed_url == url and playing.guid == guid),
                     "deleted the playing episode")
@@ -618,38 +642,53 @@ function targets.retention(r)
                         or (played_at and now - played_at >= grace * 86400))
                 if not played_out then
                     check(keep > 0, "deleted with no rule that applies")
+                    by_cap[#by_cap + 1] = { guid = guid, time = download_time(before[url][guid]) }
                 end
             end
         end
+        -- The cap deleted nothing it did not have to: at least `keep`
+        -- counted downloads newer than each one it took are still there.
+        for _, deleted in ipairs(by_cap) do
+            local newer_kept = 0
+            for _, survivor in ipairs(survivors) do
+                local time = download_time(survivor.state)
+                if library:in_download_dir(survivor.state.path) and not fresh(survivor.state, now)
+                    and (time > deleted.time or (time == deleted.time and survivor.guid < deleted.guid)) then
+                    newer_kept = newer_kept + 1
+                end
+            end
+            check(newer_kept >= keep, "the cap deleted a download it did not need to")
+        end
         if subscribed[url] and settings.enabled and keep > 0 then
-            -- Past the cap, only the playing episode and partly played ones
-            -- with something older surviving may remain.
+            -- Past the cap, only the playing episode, fresh downloads and
+            -- partly played ones with something older surviving may remain;
+            -- fresh downloads are not counted.
             local inside = {}
             for _, survivor in ipairs(survivors) do
-                if library:in_download_dir(survivor.state.path) then inside[#inside + 1] = survivor end
+                if library:in_download_dir(survivor.state.path) then
+                    survivor.time = download_time(survivor.state)
+                    survivor.fresh = fresh(survivor.state, now)
+                    inside[#inside + 1] = survivor
+                end
             end
-            if #inside > keep then
-                for _, survivor in ipairs(inside) do
-                    local state = survivor.state
-                    local protected = (playing and playing.feed_url == url and playing.guid == survivor.guid)
-                        or (playing_path and state.path == playing_path)
-                        or queued[url .. "\0" .. survivor.guid]
-                        or (state.played ~= true and (tonumber(state.position) or 0) > 0)
-                    if not protected then
-                        -- An unprotected survivor must be among the newest `keep`.
-                        local newer_count = 0
-                        local time = tonumber(state.downloaded_at)
-                        if not time or time ~= time or time == math.huge or time == -math.huge then time = 0 end
-                        for _, other in ipairs(inside) do
-                            local other_time = tonumber(other.state.downloaded_at)
-                            if not other_time or other_time ~= other_time or other_time == math.huge
-                                or other_time == -math.huge then other_time = 0 end
-                            if other_time > time or (other_time == time and other.guid < survivor.guid) then
-                                newer_count = newer_count + 1
-                            end
+            for _, survivor in ipairs(inside) do
+                local state = survivor.state
+                local protected = (playing and playing.feed_url == url and playing.guid == survivor.guid)
+                    or (playing_path and state.path == playing_path)
+                    or queued[url .. "\0" .. survivor.guid]
+                    or (not state.played and (tonumber(state.position) or 0) > 0)
+                    or survivor.fresh
+                if not protected then
+                    -- An unprotected survivor must be among the newest `keep`
+                    -- that the cap counts.
+                    local newer_count = 0
+                    for _, other in ipairs(inside) do
+                        if not other.fresh and (other.time > survivor.time
+                            or (other.time == survivor.time and other.guid < survivor.guid)) then
+                            newer_count = newer_count + 1
                         end
-                        check(newer_count < keep, "an unprotected download survived past the cap")
                     end
+                    check(newer_count < keep, "an unprotected download survived past the cap")
                 end
             end
         end

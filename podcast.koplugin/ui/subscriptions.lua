@@ -117,7 +117,6 @@ function Subscriptions:_open(subscription)
         subscription = subscription,
         get_player = self.get_player,
         on_play = self.on_play,
-        sweep = self.sweep,
         start_queue = self.start_queue,
         user_agent = self.user_agent,
     }:show()

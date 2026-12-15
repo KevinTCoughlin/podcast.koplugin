@@ -170,6 +170,69 @@ describe("Queue state", function()
     end)
 end)
 
+describe("Queue.download_now (the Download button)", function()
+    it("puts a new episode first, or moves a queued one first, clearing its failures", function()
+        local library = fresh_library()
+        Queue.add(library, episode(1))
+        Queue.add(library, episode(2))
+        assert_.truthy(Queue.download_now(library, episode(3), 100))
+        assert_.equal("g3 g1 g2", titles(library))
+        for _ = 1, Queue.MAX_ATTEMPTS do Queue.record_failure(library, episode(2), "HTTP 500") end
+        assert_.truthy(Queue.entries(library)[3].failed)
+        assert_.truthy(Queue.download_now(library, episode(2)))
+        assert_.equal("g2 g3 g1", titles(library))
+        assert_.equal(0, Queue.entries(library)[1].attempts)
+        assert_.nil_(Queue.entries(library)[1].failed)
+        assert_.equal("invalid", select(2, Queue.download_now(library, episode(4, { url = "ftp://x/4.mp3" }))))
+        assert_.equal("g2 g3 g1", titles(library))
+    end)
+
+    it("refuses an episode already downloaded", function()
+        local library = fresh_library()
+        local path = library:episode_path(episode(1))
+        os.execute("mkdir -p '" .. library.download_dir .. "'")
+        local handle = io.open(path, "wb") handle:write("x") handle:close()
+        library:mark_downloaded(episode(1), path, 1)
+        assert_.equal("downloaded", select(2, Queue.download_now(library, episode(1))))
+        assert_.len(0, Queue.entries(library))
+    end)
+
+    it("is picked next by a run already going, and reports itself downloading", function()
+        local library = fresh_library()
+        Queue.add(library, episode(1))
+        Queue.add(library, episode(2))
+        local runner = deferred_runner()
+        local fetch = fake_fetch({ ["https://x.example/1.mp3"] = "1", ["https://x.example/2.mp3"] = "2",
+            ["https://x.example/3.mp3"] = "3" })
+        Queue.start(library, { run = runner.run, fetch = fetch })
+        assert_.truthy(Queue.is_downloading(episode(1)))
+        -- The Download button, mid-run: episode 3 goes after the one running.
+        Queue.download_now(library, episode(3))
+        assert_.equal("running", select(2, Queue.start(library, { run = runner.run })))
+        runner.last().finish()
+        assert_.truthy(Queue.is_downloading(episode(3)))
+        assert_.falsy(Queue.is_downloading(episode(2)))
+        runner.last().finish()
+        runner.last().finish()
+        assert_.equal("https://x.example/1.mp3 https://x.example/3.mp3 https://x.example/2.mp3",
+            table.concat(fetch.order, " "))
+        assert_.falsy(Queue.is_downloading(episode(3)))
+    end)
+
+    it("a failed download by hand stays queued and is retried on the next run", function()
+        local library = fresh_library()
+        Queue.download_now(library, episode(1))
+        Queue.start(library, { run = Background.run_inline, fetch = fake_fetch({}) })
+        local entry = Queue.entries(library)[1]
+        assert_.equal("g1", entry.guid)
+        assert_.equal(1, entry.attempts)
+        Queue.start(library, { run = Background.run_inline,
+            fetch = fake_fetch({ ["https://x.example/1.mp3"] = "one" }) })
+        assert_.truthy(library:is_downloaded(episode(1)))
+        assert_.len(0, Queue.entries(library))
+    end)
+end)
+
 describe("Queue runs", function()
     it("downloads in order, one at a time, with transcripts, then sweeps once", function()
         local library, dir = fresh_library()
@@ -350,9 +413,15 @@ describe("Queue and retention", function()
         end
         assert_.truthy(library:is_downloaded(episode(3)))
         runner.last().finish()
-        -- The run's own sweep, at the end, applies the cap as usual.
+        -- The run's own sweep, at the end, keeps both: they are fresh, so the
+        -- cap does not count them until they have had a week to be played.
         assert_.falsy(Queue.is_running())
-        assert_.len(1, swept)
+        assert_.len(0, swept)
+        assert_.truthy(library:is_downloaded(episode(3)))
+        assert_.truthy(library:is_downloaded(episode(4)))
+        -- A week on, the cap applies to them as to any download.
+        local later = os.time() + Retention.FRESH_DAYS * 86400 + 60
+        Retention.sweep(library, { now = later })
         local left = (library:is_downloaded(episode(3)) and 1 or 0) + (library:is_downloaded(episode(4)) and 1 or 0)
         assert_.equal(1, left)
     end)

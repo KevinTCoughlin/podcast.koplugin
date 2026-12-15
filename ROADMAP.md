@@ -30,8 +30,9 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
       background subprocess when the network comes up; saved with the
       library, reorderable and cancellable; failures retried up to five
       times; never thinned by retention while queued
-- [x] Live download progress, for queued downloads: the queue polls the file
-      on disk. The Download button still runs in Trapper's blocking subprocess
+- [x] Live download progress: the queue polls the file on disk. The Download
+      button goes through the queue too: it starts at once when online
+      (queues when not), in the background, and the episode list follows it
 
 ## v0.3 — the things that make it usable daily
 
@@ -40,7 +41,9 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
 - [ ] Sleep timer
 - [x] Retention: auto-delete played episodes, cap per-show storage. Off by
       default; keep the latest N per show, delete played after D days; never
-      the playing episode, partly played only as the oldest past the cap
+      the playing episode, partly played only as the oldest past the cap, and
+      a download not yet started is not counted for its first week, so a
+      queue run bigger than the cap is not thinned before it is played
 - [x] Auto-refresh on connect, with a per-show episode limit. Off by default;
       on KOReader's `NetworkConnected`, at most every N hours, in a background
       subprocess that shows nothing, through the episode cache; lists up to N

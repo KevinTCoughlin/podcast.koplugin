@@ -523,8 +523,9 @@ UIManager:scheduleIn(1, function()
         require("net.feedcache").new{}:prune({})
     end, 30)
 
-    step("the episode actions queue a download for the next connection", function()
+    step("offline, Download queues the episode for the next connection", function()
         local Queue = require("queue")
+        local NetworkMgr = require("ui/network/manager")
         local episodes = Episodes.new{
             library = library,
             subscription = { url = FEED_URL, title = "Smoke Show" },
@@ -535,10 +536,12 @@ UIManager:scheduleIn(1, function()
             url = "http://example.org/q1.mp3" }
         local shown
         local real_show = UIManager.show
+        local real_connected = NetworkMgr.isConnected
         UIManager.show = function(manager, widget, ...)
             shown = widget
             return real_show(manager, widget, ...)
         end
+        NetworkMgr.isConnected = function() return false end
         local function button(text)
             for _, row in ipairs(shown.buttons or {}) do
                 for _, candidate in ipairs(row) do
@@ -548,6 +551,7 @@ UIManager:scheduleIn(1, function()
         end
         local ok, err = pcall(function()
             episodes:_show_actions(queued, { episodes = { queued } })
+            assert(not button("Download"), "offline, the button still says Download")
             local add = button("Download on next connect")
             assert(add, "no Download on next connect button")
             add.callback()
@@ -561,6 +565,7 @@ UIManager:scheduleIn(1, function()
             UIManager:close(shown)
         end)
         UIManager.show = real_show
+        NetworkMgr.isConnected = real_connected
         assert(ok, err)
     end)
 
@@ -683,6 +688,146 @@ UIManager:scheduleIn(1, function()
         assert(#Queue.entries(Library.new{ path = queue_library.path }) == 0, "the queue was not emptied and saved")
         assert(not Queue.is_running(), "the run did not end")
     end, 40)
+
+    -- The Download button goes through the queue runner: started at once
+    -- when online, in the background, followed live in the list. Waits for
+    -- the queue run above to end, since there is one run at a time.
+    local DL_FEED = "http://127.0.0.1/download-smoke.xml"
+    local DL_AUDIO = string.rep("abcdefghij", 20000)
+    local dl = {}
+    step_when("online, Download starts the queue runner in the background, with no modal", function()
+        return queue_library and queue_library:is_downloaded(queue_episode) and not require("queue").is_running()
+    end, function()
+        local DataStorage = require("datastorage")
+        local NetworkMgr = require("ui/network/manager")
+        local Queue = require("queue")
+        local socket = require("socket")
+        local ffiutil = require("ffi/util")
+        local server = assert(socket.bind("127.0.0.1", 0))
+        local _ip, port = server:getsockname()
+        dl.server_pid = ffiutil.runInSubProcess(function()
+            server:settimeout(60)
+            for _ = 1, 6 do
+                local client = server:accept()
+                if not client then break end
+                client:settimeout(10)
+                -- Honours Range, so a cancelled download resumes.
+                local from = 0
+                repeat
+                    local line = client:receive("*l")
+                    local start = line and line:lower():match("^range:%s*bytes=(%d+)%-")
+                    if start then from = tonumber(start) end
+                until not line or line == ""
+                local body = DL_AUDIO:sub(from + 1)
+                local status = from > 0 and ("206 Partial Content\r\nContent-Range: bytes " .. from .. "-" ..
+                    (#DL_AUDIO - 1) .. "/" .. #DL_AUDIO) or "200 OK"
+                client:send("HTTP/1.1 " .. status .. "\r\nContent-Length: " .. #body ..
+                    "\r\nConnection: close\r\n\r\n" .. body)
+                client:close()
+            end
+        end)
+        server:close()
+        assert(dl.server_pid, "could not start the test server")
+
+        dl.library = Library.new{
+            path = DataStorage:getSettingsDir() .. "/podcast-download-smoke.lua",
+            download_dir = DataStorage:getDataDir() .. "/podcasts-download-smoke",
+        }
+        dl.library:subscribe(DL_FEED, { title = "Download Smoke" })
+        -- A cap of one: the three episodes below are a batch bigger than it.
+        dl.library:set_retention{ enabled = true, keep_latest = 1, played_days = 0 }
+        dl.library:save()
+        local Podcasts = require("main")
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        plugin.library = dl.library
+        dl.episodes = {}
+        for number = 1, 3 do
+            dl.episodes[number] = { guid = "d" .. number, feed_url = DL_FEED, title = "Download " .. number,
+                url = "http://127.0.0.1:" .. port .. "/d" .. number .. ".mp3", size = #DL_AUDIO }
+        end
+        dl.feed = { channel = { title = "Download Smoke" }, episodes = dl.episodes }
+        dl.view = Episodes.new{
+            library = dl.library,
+            subscription = { url = DL_FEED, title = "Download Smoke" },
+            get_player = function() return player end,
+            start_queue = function() return plugin:_start_queue() end,
+            user_agent = "podcast.koplugin-smoke/0.1",
+        }
+        dl.view:_show_list(dl.feed)
+
+        local shown
+        local real_show = UIManager.show
+        local real_connected = NetworkMgr.isConnected
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        NetworkMgr.isConnected = function() return true end
+        local function press(text)
+            for _, row in ipairs(shown.buttons or {}) do
+                for _, candidate in ipairs(row) do
+                    if candidate.text == require("gettext")(text) then return candidate.callback() end
+                end
+            end
+            error("no " .. text .. " button")
+        end
+        local ok, err = pcall(function()
+            dl.view:_show_actions(dl.episodes[1], dl.feed)
+            press("Download")
+            assert(Queue.is_running(), "Download did not start the queue")
+            assert(Queue.is_downloading(dl.episodes[1]), "the episode is not the one downloading")
+            for _, window in ipairs(UIManager._window_stack or {}) do
+                local name = window.widget and window.widget.name
+                assert(name ~= "TrapWidget", "a TrapWidget is up: the download is modal")
+            end
+            local row = dl.view.menu.item_table[1].help_text
+            assert(row:find("downloading", 1, true), "the row does not say downloading: " .. row)
+            assert(dl.view._watch_tick, "the list is not following the download")
+            -- While it runs, the button on it cancels, and two more by hand
+            -- line up behind it.
+            dl.view:_show_actions(dl.episodes[1], dl.feed)
+            press("Cancel download")
+            assert(not Queue.contains(dl.library, dl.episodes[1]), "Cancel left it queued")
+            for number = 1, 3 do
+                dl.view:_show_actions(dl.episodes[number], dl.feed)
+                press("Download")
+            end
+            assert(#Queue.entries(dl.library) == 3, "expected three queued, got " .. #Queue.entries(dl.library))
+        end)
+        UIManager.show = real_show
+        NetworkMgr.isConnected = real_connected
+        assert(ok, err)
+
+        step_when("downloads by hand land, the list follows them, and retention keeps the whole batch", function()
+            return dl.library:is_downloaded(dl.episodes[1]) and dl.library:is_downloaded(dl.episodes[2])
+                and dl.library:is_downloaded(dl.episodes[3]) and not Queue.is_running()
+                -- The list's last repaint, which comes at its next tick.
+                and dl.view.menu and not dl.view._watch_tick
+        end, function()
+            if dl.server_pid then
+                ffiutil.terminateSubProcess(dl.server_pid)
+                ffiutil.isSubProcessDone(dl.server_pid, true)
+            end
+            for number = 1, 3 do
+                local path = dl.library:episode(dl.episodes[number]).path
+                assert(path, "episode " .. number .. " was deleted or never downloaded")
+                local handle = assert(io.open(path, "rb"), "episode " .. number .. " is gone")
+                local size = #handle:read("*a")
+                handle:close()
+                assert(size == #DL_AUDIO, "episode " .. number .. ": " .. size .. " bytes")
+            end
+            -- The run's sweep ran with a cap of one, and kept all three: none
+            -- has been started yet.
+            local reloaded = Library.new{ path = dl.library.path }
+            for number = 1, 3 do
+                assert(reloaded:is_downloaded(dl.episodes[number]), "retention deleted episode " .. number)
+            end
+            for index, row in ipairs(dl.view.menu.item_table) do
+                assert(row.help_text:find("downloaded", 1, true), "row " .. index .. ": " .. row.help_text)
+            end
+            dl.view:_close_menu()
+        end, 60)
+    end, 60)
 
     step("now playing follows a timed transcript and opens it in a TextViewer", function()
         local Transcript = require("feed.transcript")

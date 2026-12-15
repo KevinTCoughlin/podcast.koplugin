@@ -12,6 +12,13 @@ Off by default. When on, two rules apply to each subscribed show:
   * **Keep the latest N.** A show keeps at most `keep_latest` downloads (0 is
     no cap). Over it, the downloads past the newest N are deleted oldest
     first.
+  * **A fresh download does not count toward N.** A download never started
+    (not played, no saved position) is *fresh* for FRESH_DAYS after it was
+    downloaded, and while fresh it is neither counted nor deleted. So a queue
+    run that brings more episodes of a show than N keeps all of them until
+    you have had a week to play them; after that each counts like any other
+    download, and the cap deletes the oldest. Starting one ends its freshness
+    at once: it counts from then on, under the partly played rule below.
 
 And the policy that decides what is safe:
 
@@ -22,9 +29,11 @@ And the policy that decides what is safe:
     takes played ones.
   * **Past the cap, a partly played episode goes only if it is the oldest
     download the show has left.** Anything older that survives -- the episode
-    playing now, or another partly played one -- protects it. So the cap gives
-    up the episode you abandoned last spring, but not the one you paused
-    yesterday while an older one is still playing.
+    playing now, a fresh download, or another partly played one -- protects
+    it. So the cap gives up the episode you abandoned last spring, but not the
+    one you paused yesterday while an older one is still playing.
+  * **A fresh download is never deleted,** by either rule: the played rule
+    only takes played episodes, and the cap does not count it.
   * Only finished downloads count. A download in progress has no recorded
     path yet, so it is neither counted nor touched.
   * Only subscribed shows are swept: unsubscribing promises that downloads are
@@ -36,7 +45,15 @@ And the policy that decides what is safe:
 
 "Latest" is by download time, not publication date: an old episode you have
 just chosen to download is one you mean to listen to, and ranking it by its
-date would make it the first thing the cap deletes.
+date would make it the first thing the cap deletes. A download time more than
+FRESH_DAYS in the future (a clock that was wrong) is not fresh, so a bad clock
+cannot pin a download for good.
+
+Why freshness rather than ranking played episodes first: the cap's job is
+storage, and what it must never do is delete an episode before you could play
+it. Fresh downloads stepping outside the count does exactly that and nothing
+more. Making played or started episodes go first instead would delete the
+episode you are halfway through whenever a batch of new ones arrived.
 
 Sweeps run after a download finishes, after "Refresh all", when the podcast
 list opens, and from "Clean up now". None of them needs the network.
@@ -45,6 +62,10 @@ list opens, and from "Clean up now". None of them needs the network.
 local Retention = {}
 
 local DAY = 24 * 60 * 60
+
+--- Days a download stays fresh (see above): never counted by the cap, never
+-- deleted, until it is started or this long has passed since it was downloaded.
+Retention.FRESH_DAYS = 7
 
 local function partly_played(state)
     return not state.played and (tonumber(state.position) or 0) > 0
@@ -64,6 +85,15 @@ local function number_or(value, fallback)
         return fallback
     end
     return value
+end
+
+--- Whether a download is fresh: never started, and downloaded less than
+-- FRESH_DAYS ago (or less than that far in the future, for a clock that has
+-- since gone back a little). `time` is its download time, already finite.
+function Retention.is_fresh(state, time, now)
+    if state.played or partly_played(state) then return false end
+    local window = Retention.FRESH_DAYS * DAY
+    return time > now - window and time < now + window
 end
 
 --- Works out what a sweep would delete, without deleting anything.
@@ -136,12 +166,24 @@ function Retention.plan(library, opts)
             if not deleted then remaining[#remaining + 1] = download end
         end
 
-        if keep > 0 and #remaining > keep then
-            -- Oldest first through the downloads past the newest `keep`.
+        -- The cap counts every download but the fresh ones, newest first.
+        local counted = 0
+        for _, download in ipairs(remaining) do
+            if Retention.is_fresh(download.state, download.time, now) then
+                download.fresh = true
+            else
+                counted = counted + 1
+                download.rank = counted
+            end
+        end
+        if keep > 0 and counted > keep then
+            -- Oldest first, so that whether anything older survives is known
+            -- by the time a partly played download is reached.
             local older_survivor = false
-            for index = #remaining, keep + 1, -1 do
+            for index = #remaining, 1, -1 do
                 local download = remaining[index]
-                if download.playing or (partly_played(download.state) and older_survivor) then
+                if download.playing or download.fresh or download.rank <= keep
+                    or (partly_played(download.state) and older_survivor) then
                     older_survivor = true
                 else
                     deletions[#deletions + 1] = {

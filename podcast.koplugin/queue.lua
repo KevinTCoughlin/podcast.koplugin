@@ -6,8 +6,13 @@ An e-reader is usually offline when you decide you want an episode, so
 When KOReader reports the network came up (and straight away, if it is
 already up), the queue downloads its episodes **one at a time, in order**, each
 in a background subprocess that neither blocks nor traps the UI
-(`background.lua`). Each download resumes a partial file, exactly as a
-download from the episode list does, and brings the episode's transcript.
+(`background.lua`). Each download resumes a partial file and brings the
+episode's transcript and chapters.
+
+The episode list's **Download** button goes through here too
+(`Queue.download_now`): it puts the episode first and starts the run when the
+network is up, so a download by hand gets the same live progress, retries and
+cancelling as a queued one, and never puts a modal over the list.
 
   * **It survives restarts.** The queue is part of the library file, and is
     checked entry by entry when it is read back (`Queue.normalize`).
@@ -22,7 +27,9 @@ download from the episode list does, and brings the episode's transcript.
   * **Retention never deletes a queued episode** (see `Queue.protected`): not
     one still waiting, and not one a run has just downloaded, until the run
     ends. Retention sweeps once when a run ends, not after each download, so a
-    batch is not thinned while it is still arriving.
+    batch is not thinned while it is still arriving -- and nor after it has
+    arrived: a download nobody has started is not counted by the cap for its
+    first week (see retention.lua), so a run bigger than the cap keeps it all.
 
 Live progress falls out of the polling: while a download runs, every poll
 reads the size of the file on disk, which the queue list shows.
@@ -125,6 +132,29 @@ function Queue.add(library, episode, now)
     entries[#entries + 1] = entry
     store(library, entries)
     return true
+end
+
+--- Puts `episode` first in the queue, adding it if it is not there, and
+-- clears any failures it had so the next run tries it. This is the Download
+-- button: the caller starts the run when the network is up. Returns true, or
+-- false and why: "downloaded", "full" or "invalid".
+function Queue.download_now(library, episode, now)
+    local index = Queue.find(library, episode)
+    if not index then
+        local ok, why = Queue.add(library, episode, now)
+        if not ok then return false, why end
+        index = #Queue.entries(library)
+    end
+    Queue.retry(library, index)
+    Queue.move(library, index, 1)
+    return true
+end
+
+--- Whether `episode` is the one downloading now.
+function Queue.is_downloading(episode)
+    local progress = Queue.progress()
+    return progress ~= nil and type(episode) == "table"
+        and progress.feed_url == episode.feed_url and progress.guid == episode.guid
 end
 
 --- Takes the entry at `index` out. Returns it.
