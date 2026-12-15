@@ -50,6 +50,20 @@ every podcast app can write, picked with KOReader's own file chooser, and
 nothing: each show keeps the name the file gave it until the next **Refresh
 all**, so importing fifty shows does not hold the Wi-Fi on for minutes.
 
+**Auto-delete downloads** (off by default) keeps an e-reader's few gigabytes
+from filling up: keep the latest N downloads of each show, and delete played
+episodes a set number of days after you finish them. The episode playing is
+never deleted, and a partly played one only goes when it is the oldest
+download of a show over its cap; the full policy is at the top of
+[`retention.lua`](podcast.koplugin/retention.lua). It never deletes anything
+outside the download folder.
+
+```console
+$ bin/kopod retention --on --keep 3 --played-days 7
+$ bin/kopod clean --dry-run
+would delete https://feeds.npr.org/510289/podcast.xml: How investing is getting riskier (cap)
+```
+
 ```console
 $ bin/kopod import overcast.opml
 imported 23, already subscribed 1, skipped 0, duplicates 2
@@ -82,6 +96,7 @@ podcast.koplugin/
     datetime.lua     RFC 822 / RFC 3339 dates, iTunes durations
   net/fetch.lua      feed GET, and resumable episode download
   library.lua        subscriptions + per-episode state, as a Lua literal
+  retention.lua      auto-delete: keep the latest N, delete played after D days
   koaudio/           ← vendored from shoutkit.koplugin (git subtree)
 ```
 
@@ -121,10 +136,10 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 189 unit tests, dependency-free runner
+just test              # 211 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 23 widget checks
+just emulator-smoke    # load into real KOReader, assert 25 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
@@ -133,7 +148,8 @@ just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 
 `just fuzz [iterations] [seed] [target]` mutates real-shaped feeds and OPML
 files and checks properties (never raises, only http(s) feed URLs, export then
-import gives the same list back, no case slower than half a second). Every case
+import gives the same list back, retention never deletes the playing episode
+or anything outside the download folder, no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.
 
 `just emulator-smoke` is the one that matters. Unit tests cannot catch a wrong

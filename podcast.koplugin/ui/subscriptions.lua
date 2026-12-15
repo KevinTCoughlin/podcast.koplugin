@@ -34,6 +34,7 @@ function Subscriptions.new(opts)
         library = opts.library,
         get_player = opts.get_player,
         on_play = opts.on_play,
+        sweep = opts.sweep,
         user_agent = opts.user_agent,
         fetch = Fetch.new(nil, { user_agent = opts.user_agent }),
     }, Subscriptions)
@@ -102,6 +103,9 @@ function Subscriptions:show()
         close_callback = function() self.menu = nil end,
     }
     UIManager:show(self.menu)
+    -- Retention needs no network, so opening the list is a good moment for
+    -- it; after the menu, so that what it reports shows on top.
+    if self.sweep then self.sweep() end
 end
 
 function Subscriptions:_open(subscription)
@@ -110,6 +114,7 @@ function Subscriptions:_open(subscription)
         subscription = subscription,
         get_player = self.get_player,
         on_play = self.on_play,
+        sweep = self.sweep,
         user_agent = self.user_agent,
     }:show()
 end

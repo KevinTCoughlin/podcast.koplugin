@@ -104,6 +104,7 @@ function Library:load()
     self.data.subscriptions = data.subscriptions or {}
     self.data.episode_state = data.episode_state or {}
     self.data.episodes_by_feed = data.episodes_by_feed or {}
+    self.data.settings = type(data.settings) == "table" and data.settings or nil
     return true
 end
 
@@ -355,11 +356,30 @@ function Library:is_downloaded(episode)
     return true
 end
 
+--- Records a finished download. The title goes into its state too, so
+-- retention can say what it deleted without the feed at hand.
 function Library:mark_downloaded(episode, path, size)
     local state = self:episode(episode)
     state.path = path
     state.size = size
     state.downloaded_at = os.time()
+    if type(episode.title) == "string" then state.title = episode.title end
+end
+
+--- Whether `path` names something inside the download folder: below it, with
+-- no "." or ".." segment and no empty one. Retention deletes nothing else,
+-- whatever a hand-edited or corrupt library says a download's path is.
+function Library:in_download_dir(path)
+    local dir = self.download_dir
+    if type(path) ~= "string" or type(dir) ~= "string" or dir == "" then return false end
+    dir = dir:gsub("/+$", "")
+    if path:sub(1, #dir + 1) ~= dir .. "/" then return false end
+    local rest = path:sub(#dir + 2)
+    if rest == "" or rest:find("%z") then return false end
+    for segment in (rest .. "/"):gmatch("([^/]*)/") do
+        if segment == "" or segment == "." or segment == ".." then return false end
+    end
+    return true
 end
 
 --- Whether any episode other than `own` records `path` as its download.
@@ -396,6 +416,7 @@ function Library:set_position(episode, seconds)
     -- second means an episode never leaves the "in progress" list.
     if episode.duration and episode.duration > 0
         and state.position >= (episode.duration - 60) then
+        if not state.played then state.played_at = os.time() end
         state.played = true
     end
 end
@@ -410,10 +431,58 @@ function Library:is_played(episode)
     return state ~= nil and state.played == true
 end
 
+--- Marks an episode played or unplayed. `played_at` is when it was marked,
+-- which is what retention's grace period counts from.
 function Library:set_played(episode, played)
     local state = self:episode(episode)
+    if played and not state.played then state.played_at = os.time() end
     state.played = played and true or nil
-    if played then state.position = nil end
+    if played then
+        state.position = nil
+    else
+        state.played_at = nil
+    end
+end
+
+--- Retention defaults: off, and when switched on, keep the latest five
+-- downloads of each show and delete played ones a week after they were played.
+local RETENTION_DEFAULTS = { enabled = false, keep_latest = 5, played_days = 7 }
+
+Library.RETENTION_DEFAULTS = RETENTION_DEFAULTS
+
+--- The retention settings, defaults filled in. `keep_latest` 0 means no cap;
+-- `played_days` nil (or negative) means played episodes are kept.
+function Library:retention()
+    local stored = type(self.data.settings) == "table"
+        and type(self.data.settings.retention) == "table"
+        and self.data.settings.retention or {}
+    local function whole(value, fallback)
+        value = tonumber(value)
+        if not value or value ~= value or value < 0 or value > 1e6 then return fallback end
+        return math.floor(value)
+    end
+    local played_days = stored.played_days
+    if played_days == false or (tonumber(played_days) or 0) < 0 then
+        played_days = nil
+    else
+        played_days = whole(played_days, RETENTION_DEFAULTS.played_days)
+    end
+    return {
+        enabled = stored.enabled == true,
+        keep_latest = whole(stored.keep_latest, RETENTION_DEFAULTS.keep_latest),
+        played_days = played_days,
+    }
+end
+
+--- Changes retention settings. Takes any of enabled, keep_latest and
+-- played_days; `played_days = false` keeps played episodes for good.
+function Library:set_retention(changes)
+    if type(self.data.settings) ~= "table" then self.data.settings = {} end
+    local current = self:retention()
+    for key, value in pairs(changes) do current[key] = value end
+    if current.played_days == nil then current.played_days = false end
+    self.data.settings.retention = current
+    return self:retention()
 end
 
 return Library
