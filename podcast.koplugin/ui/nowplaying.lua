@@ -19,6 +19,10 @@ steps. Only "left" under the position is wall time (speed.lua).
 Under the position sits the scrubber (ui/scrubber.lua): tap the bar to jump
 there, hold it to type a time. Like the chapter buttons, it is only there when
 the backend can seek and the episode's length is known.
+
+The sleep timer button sits between Volume − and +. The timer itself lives in
+the long-lived owner (listening.lua, passed in as `sleep`), so it runs on with
+this screen closed and the book open; without an owner there is no button.
 ]]
 
 local ButtonDialog = require("ui/widget/buttondialog")
@@ -31,6 +35,7 @@ local Chapters = require("feed.chapters")
 local DateTime = require("feed.datetime")
 local ScrubBar = require("ui/scrubber")
 local Scrub = require("scrub")
+local SleepTimer = require("sleeptimer")
 local Speed = require("speed")
 local Transcript = require("feed.transcript")
 local TranscriptView = require("ui/transcript")
@@ -53,6 +58,8 @@ function NowPlaying.new(opts)
         episode = opts.episode,
         -- Called once when the screen closes, however it closes.
         on_close = opts.on_close,
+        -- The sleep timer's owner (listening.lua), or nil for no timer.
+        sleep = opts.sleep,
         dialog = nil,
         last_text = nil,
         -- Media seconds at the last write (see Speed.save_due). Starts at the
@@ -85,6 +92,8 @@ function NowPlaying:_status_text()
         local speed = self:_speed_text(elapsed, duration)
         if speed then lines[#lines + 1] = speed end
         if state == "paused" then lines[#lines + 1] = _("Paused") end
+        local sleep = self.sleep and self.sleep:sleep_text()
+        if sleep then lines[#lines + 1] = _("Sleep timer: ") .. sleep end
         local chapter = self:_chapter_text(elapsed)
         if chapter then lines[#lines + 1] = chapter end
         local cue = self:_cue_text(elapsed)
@@ -213,6 +222,85 @@ function NowPlaying:_speed_buttons()
             callback = function() self:_set_speed(Speed.step(self.player.speed, 1)) end,
         },
     }
+end
+
+--- The sleep timer chooser: the durations, then the end of the chapter
+-- (with chapters) and of the episode (with a known length), then off.
+-- Like the speed chooser, now playing does not repaint over it.
+function NowPlaying:_choose_sleep()
+    local sleep = self.sleep
+    local dialog
+    local function done()
+        if self.sleep_dialog then UIManager:close(self.sleep_dialog) end
+        self.sleep_dialog = nil
+        self.asking = nil
+        self.last_text = nil
+    end
+    local function choose(choice)
+        return function()
+            done()
+            local ok = sleep:set_sleep(choice, { chapters = self.chapters, duration = self:_duration() })
+            if not ok then
+                UIManager:show(InfoMessage:new{ text = _("Could not set the sleep timer."), timeout = 3 })
+            end
+            self:refresh()
+        end
+    end
+    local rows, row = {}, {}
+    for _i, minutes in ipairs(SleepTimer.CHOICES) do
+        row[#row + 1] = { text = string.format(_("%d min"), minutes), callback = choose(minutes) }
+        if #row == 3 then
+            rows[#rows + 1] = row
+            row = {}
+        end
+    end
+    if #row > 0 then rows[#rows + 1] = row end
+    local ends = {}
+    if self.chapters and #self.chapters > 0 then
+        ends[#ends + 1] = { text = _("End of chapter"), callback = choose("chapter") }
+    end
+    if self:_duration() then
+        ends[#ends + 1] = { text = _("End of episode"), callback = choose("episode") }
+    end
+    if #ends > 0 then rows[#rows + 1] = ends end
+    rows[#rows + 1] = {
+        {
+            text = _("Turn off"),
+            enabled = sleep:sleep_text() ~= nil,
+            callback = function()
+                done()
+                sleep:cancel_sleep()
+                self:refresh()
+            end,
+        },
+        {
+            text = _("Cancel"),
+            callback = function()
+                done()
+                self:refresh()
+            end,
+        },
+    }
+    -- Said up front, because "fades out" is the half people notice missing.
+    local title = _("Stop playing after…")
+    if not sleep:sleep_can_fade() then
+        title = title .. "\n" .. _("(This device cannot fade the volume; it will just stop.)")
+    end
+    dialog = ButtonDialog:new{
+        title = title,
+        title_align = "center",
+        buttons = rows,
+        tap_close_callback = function()
+            self.sleep_dialog = nil
+            self.asking = nil
+            self.last_text = nil
+            self:refresh()
+        end,
+    }
+    self.sleep_dialog = dialog
+    self.asking = true
+    UIManager:show(dialog)
+    return dialog
 end
 
 --- The episode's length in seconds, or nil. The player's own duration beats
@@ -514,6 +602,13 @@ function NowPlaying:_transport_buttons()
             },
         },
     }
+    if self.sleep then
+        local minutes = self.sleep:sleep_minutes()
+        table.insert(rows[2], 2, {
+            text = minutes and string.format(_("Sleep: %d min"), minutes) or _("Sleep timer"),
+            callback = function() self:_choose_sleep() end,
+        })
+    end
     local speed_row = self:_speed_buttons()
     if speed_row then table.insert(rows, 3, speed_row) end
     return rows
@@ -597,6 +692,11 @@ function NowPlaying:close()
     if self.speed_dialog then
         UIManager:close(self.speed_dialog)
         self.speed_dialog = nil
+        self.asking = nil
+    end
+    if self.sleep_dialog then
+        UIManager:close(self.sleep_dialog)
+        self.sleep_dialog = nil
         self.asking = nil
     end
     if self._poll then

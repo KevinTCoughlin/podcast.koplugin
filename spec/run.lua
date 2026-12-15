@@ -29,6 +29,7 @@ local specs = {
     "speed_spec",
     "nowplaying_spec",
     "listening_spec",
+    "sleeptimer_spec",
     "library_spec",
     "retention_spec",
     "autorefresh_spec",

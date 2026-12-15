@@ -46,9 +46,13 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
       fixed-rate PCM, so neither shows the control; Android's
       `setPlaybackParams` is noted in its stub for when that backend exists.
       Per show, with a default; positions stay in media time
-- [ ] Sleep timer. Counts wall time, since you fall asleep in real minutes;
-      an "end of chapter" or "end of episode" option must divide the media
-      time left by the speed (`Speed.wall_seconds`)
+- [x] Sleep timer. Counts wall time, since you fall asleep in real minutes;
+      an "end of chapter" or "end of episode" option divides the media time
+      left by the speed (`Speed.wall_seconds`). 15–90 minutes, end of
+      chapter (with chapters) and end of episode; paused time does not
+      count; fades the last minute only where the backend has live volume;
+      saves the position and stops; cancelled by any stop. Lives in the
+      process-wide `listening.lua`, so it fires with a book open
 - [x] Retention: auto-delete played episodes, cap per-show storage. Off by
       default; keep the latest N per show, delete played after D days; never
       the playing episode, partly played only as the oldest past the cap, and

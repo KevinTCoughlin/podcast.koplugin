@@ -142,6 +142,16 @@ faster speed loses no more on a crash and a paused one writes nothing. Only
 the mpv backend can change speed today: the control is not shown on GStreamer
 (no control channel) or ALSA, and the Android backend is not written yet.
 
+**Sleep timer**: now playing's **Sleep timer** button offers 15, 30, 45, 60
+or 90 minutes, **End of chapter** for an episode with chapters, and **End of
+episode**. Minutes are real minutes whatever the speed; the end of a chapter
+or episode comes after the episode time left divided by the speed, and moves
+with a speed change or a seek. **Paused time does not count**: pause for a
+phone call and the minutes wait. The last minute fades out where the backend
+can change the volume as it plays (mpv); on GStreamer it just stops, and the
+chooser says so. When it fires, your place is saved and playback stops, with
+the book still open; **Stop** cancels it.
+
 ```console
 $ bin/kopod speed 1 1.5            # remember 1.5× for show 1
 $ bin/kopod speed --default 1.2
@@ -237,6 +247,7 @@ podcast.koplugin/
   queue.lua          download queue: saved, reordered, run one at a time
   scrub.lua          where a tap on the scrubber lands; typed "go to" times
   speed.lua          playback rates, per-show and default; media vs wall time
+  sleeptimer.lua     the sleep timer: wall minutes, chapter or episode end
   background.lua     subprocess work that neither blocks nor traps the UI
   koaudio/           ← vendored from shoutkit.koplugin (git subtree)
 ```
@@ -278,7 +289,7 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 403 unit tests, dependency-free runner
+just test              # 428 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
 just emulator-smoke    # real KOReader: widget checks, then file manager <-> book switches
@@ -300,6 +311,8 @@ and unchanged, an intact ID3 tag gives back exactly the chapters it was
 built with, a typed or saved playback speed is always a 0.05 step between
 0.8× and 2× whatever the library file holds, and a poll loop at random speeds
 never saves a junk position or falls more than 15 s of the episode behind,
+a sleep timer counts only time played and fires exactly when it runs out or
+at a chapter start or the episode's end, and its fade never goes above where it began,
 no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.
 

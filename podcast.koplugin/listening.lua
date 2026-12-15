@@ -21,6 +21,14 @@ position by media time played (Speed.save_due) when now playing is closed:
 with the screen closed and the book open, the resume point still keeps up.
 Now playing saves for itself while it is open.
 
+The sleep timer (sleeptimer.lua) lives here too, for the same reason: it has
+to fire with the book open and now playing closed. The background tick runs
+it, and comes early when the timer is due sooner than the next tick. When it
+fires, the position is saved, playback stops, and a message says so. Any stop
+or end of the episode cancels it; starting another episode keeps a timer of
+N minutes but drops an end-of-chapter or end-of-episode one, which was about
+the episode before.
+
 Playback never stops because a screen closed, since an instance cannot tell a
 screen being replaced from the last one going. It stops when KOReader does:
 
@@ -41,6 +49,7 @@ local _ = require("gettext")
 local Library = require("library")
 local NowPlaying = require("ui/nowplaying")
 local Player = require("koaudio.player")
+local SleepTimer = require("sleeptimer")
 local Speed = require("speed")
 
 local Listening = {}
@@ -63,6 +72,7 @@ function Listening.new(opts)
         now_playing = nil,
         -- Media seconds at the last background save (see Speed.save_due).
         saved_elapsed = 0,
+        sleep = SleepTimer.new{ clock = opts.clock },
         _background = nil,
     }, Listening)
 end
@@ -90,8 +100,23 @@ function Listening:_new_player()
 end
 
 function Listening:get_player()
-    if not self.player then self.player = self:_new_player() end
+    if not self.player then
+        self.player = self:_new_player()
+        -- Every state change, at the moment it happens: a pause stops the
+        -- timer's minutes then, not at the next tick, and a stop from
+        -- anywhere (now playing's own Stop included) cancels it.
+        self.player:subscribe(function(state) self:_on_state(state) end)
+    end
     return self.player
+end
+
+function Listening:_on_state(state)
+    if not self.sleep:is_active() then return end
+    if state == "stopped" or state == "error" then
+        self.sleep:cancel(self.player)
+    else
+        self.sleep:observe(state)
+    end
 end
 
 --- Whether an episode is open in the player: playing, paused or loading.
@@ -145,6 +170,10 @@ end
 --- Called once `episode` has started playing (ui/episodes.lua): remembers
 -- it, keeps the background tick going and opens now playing.
 function Listening:started(episode)
+    local previous = self.episode
+    if self.sleep:is_active() and self.sleep.mode ~= "minutes" and previous ~= episode then
+        self.sleep:cancel(self.player)
+    end
     self.episode = episode
     self.saved_elapsed = 0
     self:ensure_background()
@@ -161,11 +190,90 @@ function Listening:tick()
     local player = self.player
     if not player then return nil end
     local state = player:tick()
+    if self.sleep:is_active() and self:is_active() and self.sleep:tick(player) == "expired" then
+        self:_slept()
+        return player.state
+    end
     if self.episode and not now_playing_open(self)
         and Speed.save_due(self.saved_elapsed, player.status and player.status.elapsed) then
         self:save_position()
     end
     return state
+end
+
+--- The sleep timer ran out: keep the place, stop, then put the volume back
+-- (cancelling after the stop, so the end is not heard at full volume).
+function Listening:_slept()
+    local player = self.player
+    self:save_position()
+    self:_stop_background()
+    if self.now_playing then
+        local screen = self.now_playing
+        self.now_playing = nil
+        screen:close()
+    end
+    player:stop()
+    self.sleep:cancel(player)
+    UIManager:show(InfoMessage:new{
+        text = _("Sleep timer: stopped. Your place is saved."),
+        timeout = 5,
+    })
+end
+
+--- Seconds to the next background tick: the usual interval, or sooner when
+-- the sleep timer is due sooner. Never under a second: positions are whole
+-- seconds, so waking more often would only spin.
+function Listening:_next_tick()
+    local wake = self.sleep:next_wake(self.player)
+    if wake and wake == wake then
+        return math.max(1, math.min(Listening.TICK_SECONDS, wake))
+    end
+    return Listening.TICK_SECONDS
+end
+
+-- Sleep timer ----------------------------------------------------------------
+
+--- Sets the sleep timer: a number of minutes, "chapter" (with
+-- `opts.chapters` and `opts.duration`) or "episode" (with `opts.duration`).
+-- Returns whether it was set.
+function Listening:set_sleep(choice, opts)
+    opts = opts or {}
+    local player = self.player
+    if not player or not self:is_active() then return false end
+    local ok
+    if choice == "chapter" then
+        ok = self.sleep:start_chapter(opts.chapters, opts.duration, player)
+    elseif choice == "episode" then
+        ok = self.sleep:start_episode(opts.duration, player)
+    else
+        ok = self.sleep:start_minutes(choice, player)
+    end
+    if ok then
+        -- So the next tick comes in time for it, not up to a tick late.
+        self:_stop_background()
+        self:ensure_background()
+    end
+    return ok
+end
+
+function Listening:cancel_sleep()
+    self.sleep:cancel(self.player)
+end
+
+--- "23 min", "end of chapter · 4 min", or nil when off.
+function Listening:sleep_text()
+    return self.sleep:describe(self.player, _)
+end
+
+--- Whole minutes left on the sleep timer, rounded up, or nil when off.
+function Listening:sleep_minutes()
+    return self.sleep:remaining_minutes(self.player)
+end
+
+--- Whether the timer can fade the volume, which depends on the backend.
+function Listening:sleep_can_fade()
+    local player = self.player
+    return player ~= nil and player:capabilities().volume == true
 end
 
 --- Keeps one background tick scheduled while an episode is open. There is
@@ -177,7 +285,7 @@ function Listening:ensure_background()
         self:tick()
         if self:is_active() then self:ensure_background() end
     end
-    UIManager:scheduleIn(Listening.TICK_SECONDS, self._background)
+    UIManager:scheduleIn(self:_next_tick(), self._background)
 end
 
 function Listening:_stop_background()
@@ -202,6 +310,7 @@ function Listening:stop()
         self:save_position()
         self.player:stop()
     end
+    self.sleep:cancel(self.player)
 end
 
 --- Opens now playing for what is playing, closing any other copy first.
@@ -219,6 +328,7 @@ function Listening:open_now_playing()
         player = player,
         library = self.library,
         episode = episode,
+        sleep = self,
         on_close = function()
             if self.now_playing == screen then self.now_playing = nil end
             -- Its saves are counted from where the screen last wrote.
