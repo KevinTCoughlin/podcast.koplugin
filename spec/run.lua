@@ -26,6 +26,8 @@ local specs = {
     "transcript_spec",
     "chapters_spec",
     "scrub_spec",
+    "speed_spec",
+    "nowplaying_spec",
     "library_spec",
     "retention_spec",
     "autorefresh_spec",

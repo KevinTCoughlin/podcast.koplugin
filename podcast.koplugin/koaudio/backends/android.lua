@@ -18,6 +18,12 @@ Implementation notes for whoever picks this up:
     parsing a file as the spawning backends do.
   * ICY metadata is *not* exposed by MediaPlayer. Live titles need either a
     separate lightweight HTTP probe of the stream headers or going without.
+  * Playback speed is `setPlaybackParams(getPlaybackParams():setSpeed(rate))`,
+    API 23+, pitch left at 1. After prepare, a non-zero speed also starts
+    playback, so while paused keep the rate and apply it on resume. Declare
+    `capabilities.speed` and add `set_speed(rate)` then; `play(item, opts)`
+    gets the rate as `opts.speed`.
+    MediaPlayer's getCurrentPosition() is media time, as `elapsed` must be.
 ]]
 
 local AndroidBackend = {}

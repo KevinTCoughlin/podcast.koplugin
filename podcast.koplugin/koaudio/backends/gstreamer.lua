@@ -35,6 +35,11 @@ That is also why `capabilities.volume` is false — the volume is baked into the
 pipeline at start and cannot be changed without rebuilding it. On MTK Kobo that
 matters less than it sounds, since A2DP volume lives on the speaker.
 
+No `capabilities.speed` either. A rate in GStreamer is a seek event with
+`rate` set, which `scaletempo` (present on the Clara Colour) turns into
+pitch-kept speed; gst-launch cannot send one, and baking a rate in at start
+would make `elapsed`, counted here from the wall clock, wrong by that factor.
+
 **Seeking is approximate and file-only.** With no control channel the seek
 happens upstream of GStreamer: skip bytes with `dd`, feed the rest down a pipe.
 That needs a bytes-per-second figure, which the caller supplies as

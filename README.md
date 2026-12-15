@@ -129,6 +129,25 @@ KOReader's own skim dialog.
 $ bin/kopod play 1 2 --from 23:45
 ```
 
+**Playback speed**, from 0.8× to 2× with the pitch kept: now playing has
+**Speed −**, **Speed +** (0.1× steps) and a button showing the speed, which
+opens every step at once plus **Default** and **Make 1.5× the default**. Each
+show remembers the speed you last chose for it; other shows play at the
+default, set in Tools → Podcasts → **Default playback speed**. Away from 1×
+the screen says how long is left at that speed ("1.5× · 16:40 left").
+Everything else stays in the episode's own time, so the resume point,
+chapters, transcript lines, the scrubber and the ±30 s steps mean the same at
+any speed; the position is saved every 15 seconds *of the episode*, so a
+faster speed loses no more on a crash and a paused one writes nothing. Only
+the mpv backend can change speed today: the control is not shown on GStreamer
+(no control channel) or ALSA, and the Android backend is not written yet.
+
+```console
+$ bin/kopod speed 1 1.5            # remember 1.5× for show 1
+$ bin/kopod speed --default 1.2
+$ bin/kopod play 1 2 --speed 150%  # this run only
+```
+
 ```console
 $ bin/kopod chapters 1 2
   1.     0:00  Cold open
@@ -215,6 +234,7 @@ podcast.koplugin/
   autorefresh.lua    refresh on NetworkConnected; what is new since last time
   queue.lua          download queue: saved, reordered, run one at a time
   scrub.lua          where a tap on the scrubber lands; typed "go to" times
+  speed.lua          playback rates, per-show and default; media vs wall time
   background.lua     subprocess work that neither blocks nor traps the UI
   koaudio/           ← vendored from shoutkit.koplugin (git subtree)
 ```
@@ -256,10 +276,10 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 350 unit tests, dependency-free runner
+just test              # 388 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 42 widget checks
+just emulator-smoke    # load into real KOReader, assert 44 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
@@ -275,7 +295,10 @@ cap and never lists an episode twice, the scrubber only ever seeks inside the
 episode and snaps only onto a nearby chapter start, a directory search gives
 only clean http(s) feeds once each, a saved queue reads back well formed
 and unchanged, an intact ID3 tag gives back exactly the chapters it was
-built with, no case slower than half a second). Every case
+built with, a typed or saved playback speed is always a 0.05 step between
+0.8× and 2× whatever the library file holds, and a poll loop at random speeds
+never saves a junk position or falls more than 15 s of the episode behind,
+no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.
 
 `just emulator-smoke` is the one that matters. Unit tests cannot catch a wrong
@@ -283,6 +306,11 @@ KOReader API call, because they never load KOReader's frontend; the emulator
 harness instantiates the real widgets and fails on exactly that. It downloads a
 KOReader release build for you and runs headless via SDL's dummy video driver,
 so it needs no display and works over SSH.
+
+`PODCAST_SMOKE_MPV_URL=http://127.0.0.1:…/episode.mp3` adds four steps that
+play that file through the real mpv backend at 1.5× and 2× (set `MPV_HOME` to
+a directory whose `mpv.conf` says `ao=null` to keep it silent). CI leaves it
+unset. Serve a local file; the smoke test never needs a real feed.
 
 ## Installing on a device
 

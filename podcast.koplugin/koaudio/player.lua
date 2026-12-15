@@ -28,6 +28,12 @@ Player.STATES = {
     error = true,
 }
 
+--- The playback rates a Player accepts, pitch kept. Wider than a UI should
+-- offer: a host narrows it to its own steps. Beyond it, time-stretching
+-- sounds broken on any resampler.
+Player.SPEED_MIN = 0.25
+Player.SPEED_MAX = 4
+
 function Player.new(opts)
     opts = opts or {}
 
@@ -47,6 +53,7 @@ function Player.new(opts)
         item = nil,
         status = {},
         volume = opts.volume or 70,
+        speed = Player.normalize_speed(opts.speed) or 1,
         listeners = {},
     }, Player)
 
@@ -115,7 +122,9 @@ function Player:play(item)
     self.status = {}
     self:_set_state("opening")
 
-    local ok, err = self.backend:play(item, { volume = self.volume })
+    -- A live stream always plays at 1x: there is nothing ahead to play faster.
+    local speed = (item.kind ~= "stream" and self:capabilities().speed) and self.speed or 1
+    local ok, err = self.backend:play(item, { volume = self.volume, speed = speed })
     if not ok then
         self:_set_state("error", { error = err or "playback failed" })
         return false, err
@@ -159,6 +168,47 @@ function Player:set_volume(level)
         self.backend:set_volume(level)
     end
     return level
+end
+
+--- A rate as a number in [SPEED_MIN, SPEED_MAX], or nil for anything that
+-- is not a number (or is NaN).
+function Player.normalize_speed(rate)
+    rate = tonumber(rate)
+    if not rate or rate ~= rate then return nil end
+    if rate < Player.SPEED_MIN then return Player.SPEED_MIN end
+    if rate > Player.SPEED_MAX then return Player.SPEED_MAX end
+    return rate
+end
+
+--- Whether the playback rate can be changed: the backend declares
+-- `capabilities.speed` and has `set_speed`, and what is playing is not a live
+-- stream. The UI offers the control only when this is true.
+function Player:can_change_speed()
+    if not self.backend or not self:capabilities().speed or not self.backend.set_speed then
+        return false
+    end
+    return not (self.item and self.item.kind == "stream")
+end
+
+--- Sets the playback rate, pitch kept, for what is playing and every later
+-- play() -- remembered like the volume. Positions stay in media time: the
+-- backend's `elapsed` is where in the file it is, whatever the rate.
+-- Returns true and the rate it set, or false and a reason.
+function Player:set_speed(rate)
+    rate = Player.normalize_speed(rate)
+    if not rate then return false, "not a playback rate" end
+    if not self.backend or not self:capabilities().speed or not self.backend.set_speed then
+        return false, "backend cannot change speed"
+    end
+    if self.item and self.item.kind == "stream" then
+        return false, "cannot change the speed of a live stream"
+    end
+    self.speed = rate
+    if self.item and self.state ~= "stopped" and self.state ~= "error" then
+        local ok, err = self.backend:set_speed(rate)
+        if not ok then return false, err end
+    end
+    return true, rate
 end
 
 --- Seeking a live stream is not a thing; refuse it here rather than in every UI.

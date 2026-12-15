@@ -7,6 +7,9 @@ local PLUGIN_DIR = "plugins/podcast.koplugin"
 package.path = PLUGIN_DIR .. "/?.lua;" .. package.path
 
 local pass, fail, skipped = 0, 0, 0
+--- Run before KOReader quits, whatever failed: a real player process must
+-- not outlive the smoke test.
+local cleanups = {}
 
 -- Set PODCAST_SMOKE_OFFLINE=1 to skip the steps that fetch a real feed. The
 -- widget steps are deterministic and must never fail quietly, so CI runs this
@@ -1211,6 +1214,161 @@ UIManager:scheduleIn(1, function()
         search.searcher:close()
     end, 30)
 
+    step("now playing changes the speed, remembers it per show, and hides it where it cannot", function()
+        local Speed = require("speed")
+        local _ = require("gettext")
+        local show = { guid = "smoke-speed-1", feed_url = FEED_URL, title = "Speed Episode",
+            url = "http://example.org/speed.mp3", duration = 1800 }
+        local backend = NullBackend.new{ scripted = { { state = "playing", elapsed = "300", duration = "1800" } } }
+        local speedy = Player.new{ backend_instance = backend }
+        assert(speedy:play{ url = show.url, title = show.title, kind = "file" })
+        speedy:tick()
+        local screen = NowPlaying.new{ player = speedy, library = library, episode = show }
+        screen:show()
+        local function find(text)
+            for _, row in ipairs(screen:_buttons()) do
+                for _, b in ipairs(row) do if b.text == text then return b end end
+            end
+        end
+        assert(find("1×"), "no speed button on now playing")
+        -- Through the real ButtonDialog: + twice, then the chooser.
+        find(_("Speed +")).callback()
+        find(_("Speed +")).callback()
+        assert(backend.speed == 1.2, "the backend is at " .. tostring(backend.speed))
+        assert(Library.new{}:show_speed(FEED_URL) == 1.2, "the show's speed was not saved")
+        assert(screen.dialog and find("1.2×"), "now playing did not show 1.2×")
+        local text = screen:_status_text()
+        assert(text:find("1.2× · 20:50 left", 1, true), "no time left at 1.2× in: " .. text)
+        local chooser = screen:_choose_speed()
+        assert(chooser.buttons and #chooser.buttons >= 4, "the chooser has no rows")
+        local Screen = require("device").screen
+        chooser:paintTo(Screen.bb, 0, 0)
+        local picked
+        for _, row in ipairs(chooser.buttons) do
+            for _, b in ipairs(row) do if b.text == "1.5×" then picked = b end end
+        end
+        picked.callback()
+        assert(backend.speed == 1.5 and not screen.asking, "the chooser did not set 1.5×")
+        screen:close()
+
+        -- The default, through the menu's real SpinWidget.
+        local Podcasts = require("main")
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        -- The plugin's own (shared) copy of the library, as now playing uses.
+        plugin.library:set_show_speed(FEED_URL, 1.5)
+        local spin = plugin:_default_speed_dialog()
+        spin.value = 1.3000000000000003
+        spin.callback(spin)
+        UIManager:close(spin)
+        assert(Library.new{}:default_speed() == 1.3, "the default is " .. Library.new{}:default_speed())
+        assert(Library.new{}:speed_for(FEED_URL) == 1.5, "the default overrode the show's own speed")
+        -- Back to 1× for the steps after, in both copies of the library.
+        for _, copy in ipairs({ plugin.library, library }) do
+            copy:set_default_speed(Speed.DEFAULT)
+            copy:set_show_speed(FEED_URL, nil)
+        end
+        library:save()
+
+        -- A backend with no speed (GStreamer, ALSA) gets no control at all.
+        local real = backend.capabilities
+        backend.capabilities = { pause = true, seek = true, volume = true }
+        local plain = NowPlaying.new{ player = speedy, library = library, episode = show }
+        plain:show()
+        for _, row in ipairs(plain:_buttons()) do
+            for _, b in ipairs(row) do
+                assert(not b.text:find("Speed", 1, true) and not b.text:find("×", 1, true),
+                    "a speed button on a backend without speed: " .. b.text)
+            end
+        end
+        plain:close()
+        backend.capabilities = real
+        speedy:stop()
+    end)
+
+    -- PODCAST_SMOKE_MPV_URL=http://127.0.0.1:.../ep.mp3 plays a local MP3
+    -- through the real mpv backend (silence it with MPV_HOME holding
+    -- "ao=null") and checks the speed reaches mpv and the position stays in
+    -- media time. Unset, as in CI, this is skipped.
+    local MPV_URL = os.getenv("PODCAST_SMOKE_MPV_URL")
+    if MPV_URL and MPV_URL ~= "" then
+        local Time = require("ui/time")
+        local Util = require("koaudio.util")
+        local real_player, real_screen, started_wall, started_media, mpv_pid
+        local show = { guid = "smoke-mpv-1", feed_url = FEED_URL, title = "mpv Episode", url = MPV_URL }
+        -- Each wait is scheduled by the step before it: step_when polls run
+        -- side by side, and a later one must not time out ahead of its turn.
+        local function stopped()
+            step_when("mpv: stopping ends the player process", function()
+                return not Util.pid_alive(mpv_pid)
+            end, function()
+                assert(mpv_pid, "no mpv pid")
+                assert(not Util.pid_alive(mpv_pid), "mpv outlived stop")
+            end, 5)
+        end
+        local function changed()
+            step_when("mpv: a speed change reaches the running player", function()
+                real_player:tick()
+                return real_player.status.speed == "2.000"
+            end, function()
+                assert(real_player.status.speed == "2.000", "status speed " .. tostring(real_player.status.speed))
+                mpv_pid = real_player.backend.pid
+                real_screen:close()
+                real_player:stop()
+                library:set_show_speed(FEED_URL, nil)
+                library:save()
+                stopped()
+            end, 10)
+        end
+        local function measured()
+            step_when("mpv: the position runs at 1.5× wall time and saves in media time", function()
+                return Time.to_s(Time.now() - started_wall) >= 6
+            end, function()
+                real_player:tick()
+                local wall = Time.to_s(Time.now() - started_wall)
+                local media = tonumber(real_player.status.elapsed) - started_media
+                local ratio = media / wall
+                logger.warn(string.format("SMOKE mpv %.1f s of media in %.1f s wall (%.2f×)", media, wall, ratio))
+                assert(ratio > 1.25 and ratio < 1.75, string.format("played at %.2f×", ratio))
+                real_screen:_save_position()
+                local saved = Library.new{}:position(show)
+                assert(math.abs(saved - tonumber(real_player.status.elapsed)) <= 1, "saved " .. saved)
+                -- Chosen on now playing, it reaches the running mpv.
+                assert(real_screen:_set_speed(2))
+                changed()
+            end, 20)
+        end
+        step("mpv: an episode starts at the show's speed", function()
+            library:set_show_speed(FEED_URL, 1.5)
+            library:save()
+            real_player = Player.new{ backend = "mpv" }
+            cleanups[#cleanups + 1] = function() real_player:stop() end
+            assert(real_player.backend_name == "mpv", "not mpv: " .. tostring(real_player.backend_name))
+            assert(real_player:can_change_speed(), "mpv does not offer speed")
+            real_player:set_speed(library:speed_for(FEED_URL))
+            assert(real_player:play{ url = MPV_URL, title = show.title, kind = "file" })
+            logger.warn("SMOKE mpv backend pid: " .. tostring(real_player.backend.pid))
+            step_when("mpv: playing at 1.5×", function()
+                return real_player:tick() == "playing" and (tonumber(real_player.status.elapsed) or 0) >= 1
+            end, function()
+                assert(real_player.state == "playing", "mpv never played: " .. tostring(real_player.status.error))
+                assert(real_player.status.speed == "1.500", "status speed " .. tostring(real_player.status.speed))
+                -- Started at the rate, with pitch correction asked for outright.
+                local handle = assert(io.open("/proc/" .. tostring(real_player.backend.pid) .. "/cmdline", "rb"))
+                local cmdline = handle:read("*a"):gsub("%z", " ")
+                handle:close()
+                assert(cmdline:find("--speed=1.500", 1, true), "mpv was not started at 1.5×: " .. cmdline)
+                assert(cmdline:find("--audio-pitch-correction=yes", 1, true), "no pitch correction: " .. cmdline)
+                real_screen = NowPlaying.new{ player = real_player, library = library, episode = show }
+                real_screen:show()
+                started_wall, started_media = Time.now(), tonumber(real_player.status.elapsed)
+                measured()
+            end, 20)
+        end)
+    else
+        skipped = skipped + 1
+        logger.warn("SMOKE SKIP: mpv playback speed (set PODCAST_SMOKE_MPV_URL)")
+    end
+
     step("plugin instantiates and registers a menu", function()
         local Podcasts = require("main")
         local registered
@@ -1314,6 +1472,7 @@ UIManager:scheduleIn(1, function()
             UIManager:scheduleIn(0.25, finish)
             return
         end
+        for _, cleanup in ipairs(cleanups) do pcall(cleanup) end
         logger.warn(string.format("SMOKE RESULT: %d passed, %d failed, %d skipped",
             pass, fail, skipped))
         UIManager:scheduleIn(0.5, function() UIManager:quit() end)

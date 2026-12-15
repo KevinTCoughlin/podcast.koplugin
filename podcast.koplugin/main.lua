@@ -24,6 +24,7 @@ local Player = require("koaudio.player")
 local Queue = require("queue")
 local QueueView = require("ui/queue")
 local Retention = require("retention")
+local Speed = require("speed")
 local Subscriptions = require("ui/subscriptions")
 
 local USER_AGENT =
@@ -380,6 +381,31 @@ function Podcasts:_show_new_episodes()
     return episodes
 end
 
+--- Sets the speed every show without one of its own plays at.
+function Podcasts:_default_speed_dialog(touchmenu)
+    local SpinWidget = require("ui/widget/spinwidget")
+    local library = self.library
+    local widget = SpinWidget:new{
+        title_text = _("Default playback speed"),
+        info_text = _("Shows you set a speed for on now playing keep their own. " ..
+            "Pitch is kept. Not every audio backend can change speed."),
+        value = library:default_speed(),
+        value_min = Speed.MIN,
+        value_max = Speed.MAX,
+        value_step = 0.1,
+        value_hold_step = 0.5,
+        precision = "%.2f",
+        default_value = Speed.DEFAULT,
+        ok_text = _("Set"),
+        callback = function(spin)
+            if library:set_default_speed(spin.value) then library:save() end
+            if touchmenu then touchmenu:updateItems() end
+        end,
+    }
+    UIManager:show(widget)
+    return widget
+end
+
 function Podcasts:_show_now_playing()
     local player = self:_get_player()
     if player.state == "stopped" or not player.item then
@@ -463,6 +489,13 @@ function Podcasts:addToMainMenu(menu_items)
             {
                 text = _("Auto-delete downloads"),
                 sub_item_table_func = function() return self:_retention_menu() end,
+            },
+            {
+                text_func = function()
+                    return _("Default playback speed: ") .. Speed.label(self.library:default_speed())
+                end,
+                keep_menu_open = true,
+                callback = function(touchmenu) self:_default_speed_dialog(touchmenu) end,
             },
             {
                 text = _("Stop playback"),

@@ -28,6 +28,7 @@ MpvBackend.__index = MpvBackend
 MpvBackend.name = "mpv"
 MpvBackend.capabilities = {
     pause = true,
+    speed = true, -- `--speed`, pitch kept by `audio-pitch-correction`
     seek = true,
     volume = true,
     metadata = true,
@@ -51,6 +52,7 @@ function MpvBackend.new(opts)
         seq = 0,
         pid = nil,
         volume = opts.volume or 70,
+        speed = 1,
     }, MpvBackend)
 end
 
@@ -89,6 +91,12 @@ function MpvBackend:play(item, opts)
         -- A live stream that stalls should recover rather than end the file.
         "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
         "--script=" .. Util.shell_escape(CONTROL_SCRIPT),
+        -- Started at its rate rather than set once running, so the first
+        -- second is not at 1x. Pitch correction is mpv's default (scaletempo2
+        -- inserted when the rate is not 1); said explicitly so a user mpv.conf
+        -- cannot turn a podcast into chipmunks.
+        "--speed=" .. string.format("%.3f", Util.clamp(tonumber(opts.speed) or 1, 0.25, 4)),
+        "--audio-pitch-correction=yes",
     }
     if item.kind == "stream" then
         -- Radio needs a real buffer on a slow link; a file does not, and
@@ -116,6 +124,7 @@ function MpvBackend:play(item, opts)
     end
     self.pid = pid
     self.volume = opts.volume or self.volume
+    self.speed = Util.clamp(tonumber(opts.speed) or 1, 0.25, 4)
     return true
 end
 
@@ -138,6 +147,14 @@ function MpvBackend:set_volume(level)
     level = Util.clamp(tonumber(level) or self.volume, 0, 100)
     self.volume = level
     return self:send("volume", level)
+end
+
+--- Playback rate, pitch kept. `elapsed` in the status file stays media time
+-- (mpv's time-pos), so positions and seeks need no conversion.
+function MpvBackend:set_speed(rate)
+    rate = Util.clamp(tonumber(rate) or self.speed, 0.25, 4)
+    self.speed = rate
+    return self:send("speed", string.format("%.3f", rate))
 end
 
 --- Relative seek, in seconds. Meaningless on a live stream; the caller checks

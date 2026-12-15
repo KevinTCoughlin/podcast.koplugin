@@ -20,6 +20,8 @@ feed that asks for the guid, and moved across. An episode table without a
 `feed_url` still reads and writes the old guid-only table.
 ]]
 
+local Speed = require("speed")
+
 local Library = {}
 Library.__index = Library
 
@@ -570,6 +572,58 @@ function Library:set_retention(changes)
     if current.played_days == nil then current.played_days = false end
     self.data.settings.retention = current
     return self:retention()
+end
+
+--- The default playback speed for every show without one of its own, 1x
+-- unless set. A saved value that is not a usable rate reads as 1x.
+function Library:default_speed()
+    local playback = type(self.data.settings) == "table" and self.data.settings.playback
+    return type(playback) == "table" and Speed.normalize(playback.speed) or Speed.DEFAULT
+end
+
+--- Sets the default speed; returns the rate stored, or nil (and stores
+-- nothing) for one that is not usable.
+function Library:set_default_speed(rate)
+    rate = Speed.normalize(rate)
+    if not rate then return nil end
+    if type(self.data.settings) ~= "table" then self.data.settings = {} end
+    local playback = self.data.settings.playback
+    if type(playback) ~= "table" then
+        playback = {}
+        self.data.settings.playback = playback
+    end
+    playback.speed = rate
+    return rate
+end
+
+--- The speed a show remembers, or nil when it has none of its own (or its
+-- saved one is not usable). Kept on the subscription, so it follows a
+-- permanent redirect and goes with an unsubscribe.
+function Library:show_speed(feed_url)
+    local subscription = feed_url and self:find(feed_url)
+    return subscription and Speed.normalize(subscription.speed) or nil
+end
+
+--- The speed an episode of `feed_url` plays at: the show's own, else the
+-- default.
+function Library:speed_for(feed_url)
+    return self:show_speed(feed_url) or self:default_speed()
+end
+
+--- Remembers `rate` for a show; nil forgets it, so the show follows the
+-- default again. Returns false for a feed that is not subscribed, or a rate
+-- that is not usable.
+function Library:set_show_speed(feed_url, rate)
+    local subscription = feed_url and self:find(feed_url)
+    if not subscription then return false end
+    if rate == nil then
+        subscription.speed = nil
+        return true
+    end
+    rate = Speed.normalize(rate)
+    if not rate then return false end
+    subscription.speed = rate
+    return true
 end
 
 --- A finite number, or nil: the library file is hand-editable, and NaN or inf
