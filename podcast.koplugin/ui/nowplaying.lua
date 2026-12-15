@@ -51,6 +51,8 @@ function NowPlaying.new(opts)
         player = opts.player,
         library = opts.library,
         episode = opts.episode,
+        -- Called once when the screen closes, however it closes.
+        on_close = opts.on_close,
         dialog = nil,
         last_text = nil,
         -- Media seconds at the last write (see Speed.save_due). Starts at the
@@ -604,6 +606,7 @@ function NowPlaying:close()
     if self.dialog then
         UIManager:close(self.dialog)
         self.dialog = nil
+        if self.on_close then self.on_close(self) end
     end
 end
 

@@ -50,6 +50,9 @@ function Episodes.new(opts)
         subscription = opts.subscription,
         get_player = opts.get_player,
         on_play = opts.on_play,
+        -- Hands the playing episode to the long-lived owner (listening.lua),
+        -- which opens now playing. Without it, now playing opens here.
+        started = opts.started,
         start_queue = opts.start_queue,
         fetch = Fetch.new(nil, { user_agent = opts.user_agent }),
         cache_dir = opts.cache_dir,
@@ -401,6 +404,10 @@ function Episodes:_play(episode, resume)
 
     if self.on_play then self.on_play(episode) end
 
+    if self.started then
+        self.started(episode)
+        return
+    end
     NowPlaying.new{
         player = player,
         library = self.library,
