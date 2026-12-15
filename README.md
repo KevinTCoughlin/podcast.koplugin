@@ -44,6 +44,19 @@ saved position: 0:19
 Subscribe → refresh → list → download (resumable) → play from disk → position
 tracked and persisted → resume where you stopped.
 
+Coming from another app? **Import OPML** (Tools → Podcasts) takes the export
+every podcast app can write, picked with KOReader's own file chooser, and
+**Export OPML** writes `podcasts.opml` into a folder you choose. Import fetches
+nothing: each show keeps the name the file gave it until the next **Refresh
+all**, so importing fifty shows does not hold the Wi-Fi on for minutes.
+
+```console
+$ bin/kopod import overcast.opml
+imported 23, already subscribed 1, skipped 0, duplicates 2
+$ bin/kopod export podcasts.opml
+exported 24 subscriptions to podcasts.opml
+```
+
 Verified against real feeds, including a **19.3 MB, 2983-episode** one:
 
 | Feed | Size | Episodes | Parse time | Lua heap |
@@ -65,6 +78,7 @@ podcast.koplugin/
   feed/
     xml.lua          pull parser: events, not a tree
     parser.lua       RSS 2.0 + Atom -> channel + episodes with audio
+    opml.lua         OPML import and export, on the same pull parser
     datetime.lua     RFC 822 / RFC 3339 dates, iTunes durations
   net/fetch.lua      feed GET, and resumable episode download
   library.lua        subscriptions + per-episode state, as a Lua literal
@@ -107,14 +121,20 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 68 unit tests, dependency-free runner
+just test              # 189 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
-just emulator-smoke    # load into real KOReader, assert 19 widget checks
+just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
+just emulator-smoke    # load into real KOReader, assert 23 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
 just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 ```
+
+`just fuzz [iterations] [seed] [target]` mutates real-shaped feeds and OPML
+files and checks properties (never raises, only http(s) feed URLs, export then
+import gives the same list back, no case slower than half a second). Every case
+replays from its seed, and a short slice of it runs in `just test`.
 
 `just emulator-smoke` is the one that matters. Unit tests cannot catch a wrong
 KOReader API call, because they never load KOReader's frontend; the emulator

@@ -22,10 +22,12 @@ local specs = {
     "datetime_spec",
     "url_spec",
     "parser_spec",
+    "opml_spec",
     "library_spec",
     "fetch_spec",
     "feedcache_spec",
     "mpv_control_spec",
+    "fuzz_spec",
 }
 
 for _, spec in ipairs(specs) do

@@ -45,7 +45,23 @@
     body. `no-store` and responses with no validators or max-age are not kept,
     and only subscribed feeds stay in the cache.
 
+- OPML import and export (Tools → Podcasts → Import OPML / Export OPML, and
+  `kopod import` / `kopod export`). Import picks a file with KOReader's file
+  chooser and subscribes without fetching anything; each show keeps the title
+  the file gave it until the next refresh. It finds feeds in nested outlines,
+  takes `xmlUrl` in any letter case or `url` on a feed outline (never on a
+  `link` or `include`), undoes `feed://`, `itpc://` and `pcast://`, reads files
+  with a byte order mark, UTF-16 or a Latin-1 declaration, and skips a feed
+  already subscribed or listed twice, http and https alike. Export writes
+  `podcasts.opml` into a chosen folder, asking before it replaces one.
+- `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
+  parser and OPML (`just fuzz`, or `luajit tools/fuzz.lua`); a short slice runs
+  with the tests.
+
 ### Changed
+- `feed/xml.lua` no longer ends a tag at a `>` inside a quoted attribute value,
+  which is legal XML: `<outline text="Before > After" xmlUrl="…"/>` lost its
+  feed. A quote a broken document leaves open still ends at the first `>`.
 - Episode state is keyed by feed URL and guid, since a guid is only unique
   within its feed. Existing guid-only state migrates to the first feed that
   asks for it. Download file names gain a short per-feed prefix.
@@ -68,6 +84,10 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
 - Trimming, tag stripping, attribute parsing, feed discovery, URL resolution
   and `curl -D` header parsing are linear; whitespace runs, unclosed `<` or a
   long `=`-less attribute name each took seconds on 40k-character input.
+- Found by the fuzz harness in `spec/fuzz.lua`: an enclosure length, episode
+  or season number of a few hundred digits was infinite ("inf MB"), and an
+  element name tens of thousands of characters long inside show notes took
+  seconds to parse.
 
 ### Not yet
 - Only the mpv audio backend exists, so playback does not work on any e-reader.

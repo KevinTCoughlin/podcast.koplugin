@@ -204,6 +204,79 @@ UIManager:scheduleIn(1, function()
         subscriptions:_close_menu()
     end)
 
+    step("Import OPML through KOReader's file chooser", function()
+        local DataStorage = require("datastorage")
+        local dir = DataStorage:getDataDir() .. "/podcast-smoke-opml"
+        os.execute("mkdir -p '" .. dir .. "'")
+        local path = dir .. "/subs.opml"
+        local handle = assert(io.open(path, "wb"))
+        handle:write("\239\187\191", [[<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><head><title>Elsewhere</title></head><body>
+  <outline text="News">
+    <outline type="rss" text="Imported &amp; Nested" xmlUrl="feed://example.org/nested.xml"/>
+  </outline>
+  <outline type="rss" text="Smoke Show again" xmlUrl="]] .. FEED_URL .. [["/>
+  <outline type="link" text="A web page" url="https://example.org/"/>
+</body></opml>]])
+        handle:close()
+
+        local subscriptions = Subscriptions.new{
+            library = library,
+            get_player = function() return player end,
+            user_agent = "podcast.koplugin-smoke/0.1",
+        }
+        subscriptions:import_opml()
+        local chooser = subscriptions.path_chooser
+        assert(chooser, "no file chooser was shown")
+        assert(chooser.file_filter("subs.opml") and chooser.file_filter("x.XML"),
+            "the chooser hides OPML files")
+        assert(not chooser.file_filter("book.epub"), "the chooser shows non-OPML files")
+        -- Long-press the file the way a user would; PathChooser then asks to
+        -- confirm, and "Choose" calls back into the plugin.
+        chooser:onMenuHold({ path = path })
+        local confirm = chooser.button_dialog
+        assert(confirm, "PathChooser did not ask to confirm the file")
+        local choose
+        for _, row in ipairs(confirm.buttons) do
+            for _, button in ipairs(row) do
+                if button.text == require("gettext")("Choose") then choose = button end
+            end
+        end
+        assert(choose, "no Choose button on the confirmation")
+        choose.callback()
+
+        local imported = library:find("http://example.org/nested.xml")
+        assert(imported, "the nested feed was not imported")
+        assert(imported.title == "Imported & Nested", "title was " .. tostring(imported.title))
+        assert(#library:subscriptions() == 2, "the duplicate feed was imported twice")
+        assert(Library.new{}:find("http://example.org/nested.xml"), "the import was not saved")
+        subscriptions:_close_menu()
+    end)
+
+    step("Export OPML writes every subscription and reads back", function()
+        local DataStorage = require("datastorage")
+        local Opml = require("feed.opml")
+        local dir = DataStorage:getDataDir() .. "/podcast-smoke-opml"
+        os.remove(dir .. "/podcasts.opml")
+        local subscriptions = Subscriptions.new{
+            library = library,
+            get_player = function() return player end,
+            user_agent = "podcast.koplugin-smoke/0.1",
+        }
+        subscriptions:export_opml()
+        local chooser = subscriptions.path_chooser
+        assert(chooser, "no folder chooser was shown")
+        chooser.onConfirm(dir)
+        UIManager:close(chooser)
+        local result = assert(Opml.read_file(dir .. "/podcasts.opml"))
+        assert(#result.feeds == #library:subscriptions(),
+            "exported " .. #result.feeds .. " of " .. #library:subscriptions())
+        -- Exporting again asks before replacing the file.
+        subscriptions:export_opml()
+        subscriptions.path_chooser.onConfirm(dir)
+        UIManager:close(subscriptions.path_chooser)
+    end)
+
     step("plugin instantiates and registers a menu", function()
         local Podcasts = require("main")
         local registered

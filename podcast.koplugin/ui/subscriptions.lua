@@ -22,6 +22,8 @@ local _ = require("gettext")
 local Episodes = require("ui/episodes")
 local FeedCache = require("net.feedcache")
 local Fetch = require("net.fetch")
+local Library = require("library")
+local Opml = require("feed.opml")
 local Parser = require("feed.parser")
 
 local Subscriptions = {}
@@ -66,7 +68,8 @@ function Subscriptions:show()
     local subscriptions = self.library:subscriptions()
     if #subscriptions == 0 then
         UIManager:show(InfoMessage:new{
-            text = _("No podcasts yet.\n\nUse \"Add a podcast\" and paste a feed URL."),
+            text = _("No podcasts yet.\n\nUse \"Add a podcast\" and paste a feed URL, " ..
+                "or \"Import OPML\" to bring your subscriptions from another app."),
         })
         return
     end
@@ -240,6 +243,117 @@ function Subscriptions:_subscribe(url)
             self:show()
         end)
     end)
+end
+
+--- The folder a file chooser starts in: KOReader's home folder.
+local function home_folder()
+    local ok, FileManagerUtil = pcall(require, "apps/filemanager/filemanagerutil")
+    if ok and FileManagerUtil.getHomeFolder then return FileManagerUtil.getHomeFolder() end
+    return require("device").home_dir or "."
+end
+
+local function is_opml_name(name)
+    local lower = tostring(name):lower()
+    return lower:match("%.opml$") ~= nil or lower:match("%.xml$") ~= nil
+end
+
+--- Subscribes to every feed in an OPML file. Fetches nothing: each new show
+-- keeps the title the file gave it until the next refresh. Returns the
+-- message to show.
+function Subscriptions:import_file(path)
+    local result, err = Opml.read_file(path)
+    if not result then
+        return _("Could not import that file.\n\n") .. tostring(err)
+    end
+    if #result.feeds == 0 then
+        return _("That file lists no podcast feeds.")
+    end
+    local added, existing = Opml.import(self.library, result.feeds)
+    if added > 0 then self.library:save() end
+
+    local lines = { string.format(_("Imported %d podcasts."), added) }
+    if existing > 0 then
+        lines[#lines + 1] = string.format(_("%d already subscribed."), existing)
+    end
+    if result.skipped > 0 then
+        lines[#lines + 1] = string.format(_("%d entries had no usable feed URL."), result.skipped)
+    end
+    if added > 0 then
+        lines[#lines + 1] = _("\nUse \"Refresh all\" to fetch their episodes.")
+    end
+    return table.concat(lines, "\n")
+end
+
+--- Lets the user pick an OPML file with KOReader's file chooser and imports it.
+function Subscriptions:import_opml()
+    local PathChooser = require("ui/widget/pathchooser")
+    self.path_chooser = PathChooser:new{
+        title = _("Long-press an OPML file to import it"),
+        select_directory = false,
+        select_file = true,
+        file_filter = is_opml_name,
+        path = home_folder(),
+        onConfirm = function(path)
+            self.path_chooser = nil
+            UIManager:show(InfoMessage:new{ text = self:import_file(path) })
+            self:_close_menu()
+            if #self.library:subscriptions() > 0 then self:show() end
+        end,
+    }
+    UIManager:show(self.path_chooser)
+end
+
+--- Writes every subscription to `<folder>/podcasts.opml`. Returns the path,
+-- or nil and an error.
+function Subscriptions:export_to(folder)
+    local path = folder:gsub("/+$", "") .. "/podcasts.opml"
+    local text = Opml.serialize(self.library:subscriptions(), { title = _("Podcasts") })
+    if not Library.write_atomically(path, text) then
+        return nil, _("Could not write ") .. path
+    end
+    return path
+end
+
+--- Lets the user pick a folder and exports the subscriptions there as OPML.
+function Subscriptions:export_opml()
+    if #self.library:subscriptions() == 0 then
+        show_error(_("Nothing to export: there are no subscriptions."))
+        return
+    end
+    local PathChooser = require("ui/widget/pathchooser")
+    self.path_chooser = PathChooser:new{
+        title = _("Long-press a folder to export podcasts.opml into it"),
+        select_directory = true,
+        select_file = false,
+        show_files = false,
+        path = home_folder(),
+        onConfirm = function(folder)
+            self.path_chooser = nil
+            local function export()
+                local path, err = self:export_to(folder)
+                if not path then
+                    show_error(err)
+                    return
+                end
+                UIManager:show(InfoMessage:new{
+                    text = string.format(_("Exported %d podcasts to\n%s"),
+                        #self.library:subscriptions(), path),
+                })
+            end
+            local existing = io.open(folder:gsub("/+$", "") .. "/podcasts.opml", "rb")
+            if existing then
+                existing:close()
+                UIManager:show(ConfirmBox:new{
+                    text = _("podcasts.opml already exists in that folder. Replace it?"),
+                    ok_text = _("Replace"),
+                    ok_callback = export,
+                })
+            else
+                export()
+            end
+        end,
+    }
+    UIManager:show(self.path_chooser)
 end
 
 --- Refreshes every subscription's episode count and title in one pass.

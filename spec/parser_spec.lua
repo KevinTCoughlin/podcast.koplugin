@@ -479,3 +479,30 @@ describe("Parser fuzz findings", function()
             '<link rel="alternate" type=" application/RSS+xml ; charset=utf-8 " href="f.xml">', "http://h/"))
     end)
 end)
+
+describe("Parser fuzz findings (OPML loop)", function()
+    it("rejects a length too long to be a number", function()
+        -- A long enough digit string is infinite to tonumber: "inf MB".
+        local item = '<item><guid>a</guid><itunes:episode>' .. string.rep("9", 400) ..
+            '</itunes:episode><enclosure url="http://x/a.mp3" type="audio/mpeg" length="' ..
+            string.rep("9", 400) .. '"/></item>'
+        local episode = Parser.parse(rss(nil, item)).episodes[1]
+        assert_.nil_(episode.size)
+        assert_.nil_(episode.episode_number)
+    end)
+
+    it("still reads a length with leading zeros", function()
+        local item = '<item><guid>a</guid><enclosure url="http://x/a.mp3" type="audio/mpeg" length="' ..
+            string.rep("0", 40) .. '42"/></item>'
+        assert_.equal(42, Parser.parse(rss(nil, item)).episodes[1].size)
+    end)
+
+    it("handles a long element name inside show notes in linear time", function()
+        -- local_name's unanchored pattern retried from every character.
+        local name = string.rep("x", 60000) .. ":"
+        assert_.quick("local_name", function()
+            Parser.parse(rss(nil, "<item><description>a<" .. name .. ">b</" .. name ..
+                "></description><enclosure url=\"http://x/a.mp3\"/></item>"))
+        end)
+    end)
+end)

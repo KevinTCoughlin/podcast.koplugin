@@ -98,8 +98,16 @@ function Podcasts:addToMainMenu(menu_items)
             },
             {
                 text = _("Refresh all"),
-                separator = true,
                 callback = function() self:_subscriptions():refresh_all() end,
+            },
+            {
+                text = _("Import OPML"),
+                callback = function() self:_subscriptions():import_opml() end,
+            },
+            {
+                text = _("Export OPML"),
+                separator = true,
+                callback = function() self:_subscriptions():export_opml() end,
             },
             {
                 text = _("Stop playback"),
