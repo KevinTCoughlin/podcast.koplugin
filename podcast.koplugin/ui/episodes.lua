@@ -49,6 +49,10 @@ function Episodes.new(opts)
         sweep = opts.sweep,
         fetch = Fetch.new(nil, { user_agent = opts.user_agent }),
         cache_dir = opts.cache_dir,
+        -- The list of new episodes rather than one show's feed.
+        inbox = opts.inbox,
+        -- Rows above the episodes: { text, action }.
+        extra_items = opts.extra_items,
     }, Episodes)
 end
 
@@ -159,31 +163,44 @@ function Episodes:show()
     end
 end
 
-function Episodes:_show_list(feed)
-    if #feed.episodes == 0 then
-        show_error(_("This feed has no playable episodes."))
-        return
+--- The menu rows: any extra rows, then one per episode. Returns the rows and
+-- the index of the episode `focus_guid`, if given.
+function Episodes:_items(feed, focus_guid)
+    local items, focus_index = {}, nil
+    for _index, extra in ipairs(self.extra_items or {}) do
+        items[#items + 1] = { text = extra.text, action = extra.action }
     end
-
-    local items = {}
     for _index, episode in ipairs(feed.episodes) do
         items[#items + 1] = {
             text = episode.title,
             help_text = self:_describe(episode),
             episode = episode,
         }
+        if focus_guid and episode.guid == focus_guid then focus_index = #items end
+    end
+    return items, focus_index
+end
+
+function Episodes:_show_list(feed)
+    if #feed.episodes == 0 then
+        show_error(_("This feed has no playable episodes."))
+        return
     end
 
     self:_close_menu()
     self.menu = Menu:new{
         title = feed.channel.title or self.subscription.title,
-        item_table = items,
+        item_table = (self:_items(feed)),
         is_borderless = true,
         is_popout = false,
         width = Screen:getWidth(),
         height = Screen:getHeight(),
         onMenuSelect = function(_menu, item)
-            self:_show_actions(item.episode, feed)
+            if item.action then
+                item.action()
+            else
+                self:_show_actions(item.episode, feed)
+            end
             return true
         end,
         close_callback = function() self.menu = nil end,
@@ -200,15 +217,7 @@ end
 -- hundred-item list.
 function Episodes:_refresh_list(feed, focus_guid)
     if not self.menu then return end
-    local items, focus_index = {}, nil
-    for index, episode in ipairs(feed.episodes) do
-        items[#items + 1] = {
-            text = episode.title,
-            help_text = self:_describe(episode),
-            episode = episode,
-        }
-        if focus_guid and episode.guid == focus_guid then focus_index = index end
-    end
+    local items, focus_index = self:_items(feed, focus_guid)
     self.menu:switchItemTable(nil, items, focus_index)
 end
 
@@ -413,6 +422,30 @@ function Episodes:_show_actions(episode, feed)
                 callback = function()
                     close()
                     self:_show_transcript(episode)
+                end,
+            },
+        })
+    end
+
+    if self.inbox then
+        table.insert(buttons, {
+            {
+                text = _("Remove from new episodes"),
+                callback = function()
+                    close()
+                    self.library:dismiss_new(episode)
+                    self.library:save()
+                    for index, listed in ipairs(feed.episodes) do
+                        if listed == episode then
+                            table.remove(feed.episodes, index)
+                            break
+                        end
+                    end
+                    if #feed.episodes == 0 then
+                        self:_close_menu()
+                    else
+                        self:_refresh_list(feed)
+                    end
                 end,
             },
         })

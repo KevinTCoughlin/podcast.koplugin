@@ -15,7 +15,9 @@ local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local _ = require("gettext")
 
+local AutoRefresh = require("autorefresh")
 local Detect = require("koaudio.detect")
+local Episodes = require("ui/episodes")
 local Library = require("library")
 local NowPlaying = require("ui/nowplaying")
 local Player = require("koaudio.player")
@@ -30,8 +32,16 @@ local Podcasts = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+--- State shared by every instance. KOReader makes a plugin instance for the
+-- file manager and another for each document, and work started in the
+-- background outlives the instance that started it: with a library each, the
+-- instance that finished a refresh and the one now open would each save its
+-- own copy over the other's.
+local shared = {}
+
 function Podcasts:init()
-    self.library = Library.new{}
+    shared.library = shared.library or Library.new{}
+    self.library = shared.library
     -- Lazily constructed: building a Player probes every backend, and there is
     -- no reason to do that for a user who never opens the menu.
     self.player = nil
@@ -167,6 +177,154 @@ function Podcasts:_retention_menu()
     }
 end
 
+--- KOReader broadcasts this whenever the network comes up, whoever brought it
+-- up. Starting the work a moment later, as KOSync does, gives DNS time.
+function Podcasts:onNetworkConnected()
+    if self._on_connect then UIManager:unschedule(self._on_connect) end
+    self._on_connect = function()
+        self._on_connect = nil
+        self:_auto_refresh()
+    end
+    UIManager:scheduleIn(AutoRefresh.CONNECT_DELAY, self._on_connect)
+end
+
+--- A small notification, not a dialog: it does not take the page away from
+-- whatever is being read.
+local function notify(text)
+    local ok, Notification = pcall(require, "ui/widget/notification")
+    if ok then
+        UIManager:show(Notification:new{ text = text })
+    else
+        UIManager:show(InfoMessage:new{ text = text, timeout = 3 })
+    end
+end
+
+--- Refreshes in the background if auto-refresh is on and due (see
+-- autorefresh.lua), or always with `force`. Returns AutoRefresh.start's result.
+function Podcasts:_auto_refresh(force)
+    return AutoRefresh.start(self.library, {
+        force = force,
+        user_agent = USER_AGENT,
+        on_done = function(summary)
+            if #summary.new > 0 then
+                notify(string.format(_("Podcasts: %d new episodes"), #summary.new))
+            elseif force then
+                notify(summary.refreshed > 0 and _("Podcasts: nothing new")
+                    or _("Podcasts: could not reach the feeds"))
+            end
+        end,
+    })
+end
+
+function Podcasts:_auto_refresh_menu()
+    local library = self.library
+    local function settings() return library:auto_refresh() end
+    local function spin(title, info, value, limits, apply)
+        local SpinWidget = require("ui/widget/spinwidget")
+        UIManager:show(SpinWidget:new{
+            title_text = title,
+            info_text = info,
+            value = value,
+            value_min = limits[1],
+            value_max = limits[2],
+            ok_text = _("Set"),
+            callback = function(widget) apply(widget.value) end,
+        })
+    end
+    local limits = Library.AUTO_REFRESH_LIMITS
+    return {
+        {
+            text = _("Refresh when Wi-Fi connects"),
+            checked_func = function() return settings().enabled end,
+            callback = function()
+                library:set_auto_refresh{ enabled = not settings().enabled }
+                library:save()
+            end,
+        },
+        {
+            text_func = function()
+                return string.format(_("At most every %d hours"), settings().interval_hours)
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu)
+                spin(_("Refresh at most every"),
+                    _("Hours between automatic refreshes, however often the Wi-Fi connects."),
+                    settings().interval_hours, limits.interval_hours, function(value)
+                        library:set_auto_refresh{ interval_hours = value }
+                        library:save()
+                        if touchmenu then touchmenu:updateItems() end
+                    end)
+            end,
+        },
+        {
+            text_func = function()
+                return string.format(_("New episodes per show: %d"), settings().per_show)
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu)
+                spin(_("New episodes per show"),
+                    _("The most new episodes of one show that a refresh lists."),
+                    settings().per_show, limits.per_show, function(value)
+                        library:set_auto_refresh{ per_show = value }
+                        library:save()
+                        if touchmenu then touchmenu:updateItems() end
+                    end)
+            end,
+        },
+        {
+            text_func = function()
+                local last = settings().last_run
+                if AutoRefresh.is_running() then return _("Refreshing in the background…") end
+                if not last then return _("Refresh in the background now") end
+                return string.format(_("Refresh in the background now (last %s)"),
+                    os.date("%m-%d %H:%M", last))
+            end,
+            enabled_func = function()
+                return not AutoRefresh.is_running() and #library:subscriptions() > 0
+            end,
+            callback = function()
+                local NetworkMgr = require("ui/network/manager")
+                NetworkMgr:runWhenOnline(function() self:_auto_refresh(true) end)
+            end,
+        },
+    }
+end
+
+--- The new episodes auto-refresh listed, across every show, in the episode
+-- list's own widget so the usual actions apply.
+function Podcasts:_show_new_episodes()
+    local list = self.library:new_episodes()
+    if #list == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("No new episodes.\n\nTurn on \"Auto-refresh on connect\" to have new " ..
+                "episodes listed here when the Wi-Fi comes up."),
+        })
+        return
+    end
+    local library = self.library
+    local episodes = Episodes.new{
+        library = library,
+        subscription = { title = _("New episodes") },
+        get_player = function() return self:_get_player() end,
+        on_play = function(episode) self.playing_episode = episode end,
+        sweep = function() return self:_sweep() end,
+        user_agent = USER_AGENT,
+        inbox = true,
+    }
+    episodes.extra_items = {
+        {
+            text = _("Mark all as seen"),
+            action = function()
+                library:clear_new()
+                library:save()
+                episodes:_close_menu()
+            end,
+        },
+    }
+    episodes:_show_list({ channel = { title = _("New episodes") }, episodes = list })
+    return episodes
+end
+
 function Podcasts:_show_now_playing()
     local player = self:_get_player()
     if player.state == "stopped" or not player.item then
@@ -200,8 +358,16 @@ function Podcasts:addToMainMenu(menu_items)
             },
             {
                 text = _("Podcasts"),
-                separator = true,
                 callback = function() self:_subscriptions():show() end,
+            },
+            {
+                text_func = function()
+                    local count = self.library:new_count()
+                    if count == 0 then return _("New episodes") end
+                    return string.format(_("New episodes (%d)"), count)
+                end,
+                separator = true,
+                callback = function() self:_show_new_episodes() end,
             },
             {
                 text = _("Add a podcast"),
@@ -219,6 +385,10 @@ function Podcasts:addToMainMenu(menu_items)
                 text = _("Export OPML"),
                 separator = true,
                 callback = function() self:_subscriptions():export_opml() end,
+            },
+            {
+                text = _("Auto-refresh on connect"),
+                sub_item_table_func = function() return self:_auto_refresh_menu() end,
             },
             {
                 text = _("Auto-delete downloads"),
@@ -257,6 +427,10 @@ end
 -- backend process.
 function Podcasts:onCloseWidget()
     if self.player then self.player:stop() end
+    if self._on_connect then
+        UIManager:unschedule(self._on_connect)
+        self._on_connect = nil
+    end
 end
 
 return Podcasts

@@ -26,6 +26,7 @@ local specs = {
     "transcript_spec",
     "library_spec",
     "retention_spec",
+    "autorefresh_spec",
     "fetch_spec",
     "feedcache_spec",
     "mpv_control_spec",

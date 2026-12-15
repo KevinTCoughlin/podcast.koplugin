@@ -38,7 +38,10 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
 - [x] Retention: auto-delete played episodes, cap per-show storage. Off by
       default; keep the latest N per show, delete played after D days; never
       the playing episode, partly played only as the oldest past the cap
-- [ ] Auto-refresh on connect, with a per-show episode limit
+- [x] Auto-refresh on connect, with a per-show episode limit. Off by default;
+      on KOReader's `NetworkConnected`, at most every N hours, in a background
+      subprocess that shows nothing, through the episode cache; lists up to N
+      new episodes per show under "New episodes"
 
 ## v0.4 — discovery
 

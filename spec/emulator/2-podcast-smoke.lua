@@ -31,6 +31,25 @@ local function step(name, body, needs_network)
     end
 end
 
+--- A step that has to wait for work running in the background: polls `ready`
+-- every quarter second and runs `body` as a step once it is true, or once
+-- `timeout` seconds have passed (when `body` is expected to fail).
+local waiting = 0
+local function step_when(name, ready, body, timeout)
+    waiting = waiting + 1
+    local deadline = os.time() + (timeout or 30)
+    local function poll()
+        local ok, is_ready = pcall(ready)
+        if (ok and is_ready) or os.time() >= deadline then
+            step(name, body)
+            waiting = waiting - 1
+        else
+            UIManager:scheduleIn(0.25, poll)
+        end
+    end
+    UIManager:scheduleIn(0.25, poll)
+end
+
 UIManager:scheduleIn(1, function()
     local DateTime, Episodes, Fetch, Library, NowPlaying, Parser, Subscriptions
     local NullBackend, Player
@@ -353,6 +372,157 @@ UIManager:scheduleIn(1, function()
         library:save()
     end)
 
+    step("Auto-refresh menu is off by default and sets its values through SpinWidgets", function()
+        local Podcasts = require("main")
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        plugin.library = library
+        local menu_items = {}
+        plugin:addToMainMenu(menu_items)
+        local entry, new_entry
+        for _, sub in ipairs(menu_items.podcasts.sub_item_table) do
+            if sub.text == require("gettext")("Auto-refresh on connect") then entry = sub end
+            if sub.text_func and sub.text_func():find(require("gettext")("New episodes"), 1, true) then
+                new_entry = sub
+            end
+        end
+        assert(entry and entry.sub_item_table_func, "no Auto-refresh submenu")
+        assert(new_entry, "no New episodes entry")
+        local items = entry.sub_item_table_func()
+        assert(items[1].checked_func() == false, "auto-refresh is not off by default")
+        local shown
+        local real_show = UIManager.show
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        local ok, err = pcall(function()
+            items[2].callback()
+            assert(shown and shown.value_max == 168, "the interval did not open a SpinWidget")
+            shown.callback({ value = 12 })
+            UIManager:close(shown)
+            items[3].callback()
+            assert(shown and shown.value_max == 50, "per show did not open a SpinWidget")
+            shown.callback({ value = 4 })
+            UIManager:close(shown)
+            for _, item in ipairs(items) do
+                if item.text_func then assert(type(item.text_func()) == "string") end
+                if item.enabled_func then item.enabled_func() end
+            end
+            -- With nothing new, the entry says so rather than opening a list.
+            new_entry.callback()
+            assert(shown and shown.text and shown.text:find("No new episodes", 1, true),
+                "no message for an empty list")
+            UIManager:close(shown)
+        end)
+        UIManager.show = real_show
+        assert(ok, err)
+        assert(library:auto_refresh().interval_hours == 12, "interval was not set")
+        assert(library:auto_refresh().per_show == 4, "per show was not set")
+        assert(not library:auto_refresh().enabled, "setting values turned it on")
+    end)
+
+    step("NetworkConnected reaches the plugin in the file manager", function()
+        local FileManager = require("apps/filemanager/filemanager")
+        local Event = require("ui/event")
+        local fm = assert(FileManager.instance, "no file manager")
+        local instance
+        for _, child in ipairs(fm) do
+            if type(child) == "table" and child._auto_refresh then instance = child end
+        end
+        assert(instance, "the plugin is not one of the file manager's modules")
+        UIManager:broadcastEvent(Event:new("NetworkConnected"))
+        assert(instance._on_connect, "NetworkConnected did not schedule a refresh")
+        -- That instance's own library has auto-refresh off; do not leave it pending.
+        UIManager:unschedule(instance._on_connect)
+        instance._on_connect = nil
+    end)
+
+    local auto_library, auto_plugin
+    local AUTO_URL = "https://example.org/podcast-smoke-auto.xml"
+    step("a connection starts a refresh in a background subprocess", function()
+        local DataStorage = require("datastorage")
+        local FeedCache = require("net.feedcache")
+        local function rss(count)
+            local items = {}
+            for number = count, 1, -1 do
+                items[#items + 1] = string.format("<item><title>Auto %d</title><guid>a%d</guid>" ..
+                    "<pubDate>%s</pubDate><enclosure url=\"https://example.org/a%d.mp3\" " ..
+                    "type=\"audio/mpeg\"/></item>", number, number,
+                    os.date("!%a, %d %b %Y %H:%M:%S +0000", 1760000000 + number * 86400), number)
+            end
+            return "<rss><channel><title>Auto Smoke</title>" .. table.concat(items) .. "</channel></rss>"
+        end
+        -- A fresh cached copy, so the subprocess makes no request at all.
+        local served = { get = function(_self, url)
+            return rss(5), nil, 200, { url = url, max_age = 3600, etag = '"smoke"' }
+        end }
+        assert(FeedCache.new{}:get(served, AUTO_URL) == rss(5), "could not prime the feed cache")
+        assert(FeedCache.new{}:is_fresh(AUTO_URL), "the primed copy is not fresh")
+
+        auto_library = Library.new{
+            path = DataStorage:getSettingsDir() .. "/podcast-auto-smoke.lua",
+            download_dir = library.download_dir,
+        }
+        local subscription = auto_library:subscribe(AUTO_URL, { title = "Auto Smoke" })
+        -- Seen up to episode 3 at the last refresh.
+        subscription.seen_until = 1760000000 + 3 * 86400
+        subscription.seen_guids = { "a3", "a2", "a1" }
+        auto_library:set_auto_refresh{ enabled = true, per_show = 3 }
+        auto_library:save()
+
+        local Podcasts = require("main")
+        auto_plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        auto_plugin.library = auto_library
+        auto_plugin:onNetworkConnected()
+        assert(auto_plugin._on_connect, "no refresh was scheduled")
+    end)
+
+    step_when("the background refresh lists what is new, and the UI stayed free", function()
+        return auto_library and auto_library:new_count(AUTO_URL) > 0
+    end, function()
+        assert(auto_library:new_count(AUTO_URL) == 2,
+            "expected 2 new episodes, got " .. auto_library:new_count(AUTO_URL))
+        local reloaded = Library.new{ path = auto_library.path }
+        assert(reloaded:new_count(AUTO_URL) == 2, "the refresh was not saved")
+        assert(reloaded:auto_refresh().last_run, "last_run was not recorded")
+        assert(not require("autorefresh").is_running(), "the refresh is still marked running")
+        -- No Trapper widget, no dialog: nothing was put over the page.
+        for _, window in ipairs(UIManager._window_stack or {}) do
+            local name = window.widget and window.widget.name
+            assert(name ~= "TrapWidget", "a TrapWidget is up")
+        end
+
+        local view = auto_plugin:_show_new_episodes()
+        assert(view and view.menu, "no New episodes list")
+        local rows = view.menu.item_table
+        assert(rows[1].text == require("gettext")("Mark all as seen"), "first row: " .. tostring(rows[1].text))
+        assert(rows[2].text == "Auto 5" and rows[3].text == "Auto 4", "rows: " .. tostring(rows[2].text))
+        local shown
+        local real_show = UIManager.show
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        local ok, err = pcall(function()
+            view:_show_actions(rows[2].episode, { episodes = { rows[2].episode, rows[3].episode } })
+            local remove
+            for _, row in ipairs(shown.buttons) do
+                for _, button in ipairs(row) do
+                    if button.text == require("gettext")("Remove from new episodes") then remove = button end
+                end
+            end
+            assert(remove, "no Remove from new episodes button")
+            remove.callback()
+            assert(auto_library:new_count(AUTO_URL) == 1, "Remove did not take it off the list")
+            rows[1].action()
+            assert(auto_library:new_count() == 0, "Mark all as seen left episodes listed")
+        end)
+        UIManager.show = real_show
+        view:_close_menu()
+        assert(ok, err)
+        require("net.feedcache").new{}:prune({})
+    end, 30)
+
     step("now playing follows a timed transcript and opens it in a TextViewer", function()
         local Transcript = require("feed.transcript")
         local DataStorage = require("datastorage")
@@ -541,7 +711,14 @@ UIManager:scheduleIn(1, function()
         end
     end)
 
-    logger.warn(string.format("SMOKE RESULT: %d passed, %d failed, %d skipped",
-        pass, fail, skipped))
-    UIManager:scheduleIn(0.5, function() UIManager:quit() end)
+    local function finish()
+        if waiting > 0 then
+            UIManager:scheduleIn(0.25, finish)
+            return
+        end
+        logger.warn(string.format("SMOKE RESULT: %d passed, %d failed, %d skipped",
+            pass, fail, skipped))
+        UIManager:scheduleIn(0.5, function() UIManager:quit() end)
+    end
+    finish()
 end)

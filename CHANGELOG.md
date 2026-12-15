@@ -78,12 +78,30 @@
   a hundred hours, bounded JSON nesting, valid UTF-8, and the declared type
   overruled when the content says otherwise. Deleting a download, by hand or
   by retention, deletes its transcript. `kopod transcript` prints one.
+- Auto-refresh on connect (Tools → Podcasts → Auto-refresh on connect, and
+  `kopod autorefresh` / `kopod new`). Off by default. When on, KOReader's
+  `NetworkConnected` event, from whatever brought the Wi-Fi up, starts a
+  refresh at most every N hours (default 6, counted from the last refresh
+  that reached a feed; a clock that went backwards counts as due). It runs
+  in a background subprocess (`background.lua`) that shows nothing and
+  captures no taps, goes through the episode cache so a fresh feed costs no
+  request and a stale one a conditional one, and parses each feed only as
+  far as it needs. New episodes, up to N per show (default 3), are listed
+  under **New episodes**, with "Mark all as seen" and "Remove from new
+  episodes"; the podcast list shows "N new" per show, and a small
+  notification says how many were found. A show's first refresh only records
+  what it has, so turning this on does not list a back catalogue; played
+  episodes drop off the list, and the list follows a permanent redirect and
+  goes with an unsubscribe.
 - `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
-  parser, OPML, transcripts and retention (`just fuzz`, or `luajit tools/fuzz.lua`); a
-  short slice runs with the tests.
+  parser, OPML, transcripts, retention and auto-refresh (`just fuzz`, or
+  `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed
+- Every plugin instance (the file manager's, and each document's) shares one
+  library object, so work that finishes in the background after the instance
+  that started it has closed cannot be overwritten by a stale copy.
 - `feed/xml.lua` no longer ends a tag at a `>` inside a quoted attribute value,
   which is legal XML: `<outline text="Before > After" xmlUrl="…"/>` lost its
   feed. A quote a broken document leaves open still ends at the first `>`.
@@ -109,6 +127,9 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
 - Trimming, tag stripping, attribute parsing, feed discovery, URL resolution
   and `curl -D` header parsing are linear; whitespace runs, unclosed `<` or a
   long `=`-less attribute name each took seconds on 40k-character input.
+- The library file kept NaN and infinity as `nan` and `-inf`, which read back
+  as nil at best and, for `-inf`, as an error that lost the whole file. They
+  are now written as `0/0`, `1/0` and `-1/0`. Found by fuzzing auto-refresh.
 - Found by the fuzz harness in `spec/fuzz.lua`: an enclosure length, episode
   or season number of a few hundred digits was infinite ("inf MB"), and an
   element name tens of thousands of characters long inside show notes took

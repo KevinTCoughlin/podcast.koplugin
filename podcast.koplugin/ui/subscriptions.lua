@@ -51,8 +51,10 @@ function Subscriptions:_close_menu()
     end
 end
 
-local function describe(subscription)
+local function describe(subscription, library)
     local parts = {}
+    local new = library:new_count(subscription.url)
+    if new > 0 then parts[#parts + 1] = string.format(_("%d new"), new) end
     if subscription.author then parts[#parts + 1] = subscription.author end
     if (subscription.episode_count or 0) > 0 then
         parts[#parts + 1] = string.format(_("%d episodes"), subscription.episode_count)
@@ -79,7 +81,7 @@ function Subscriptions:show()
     for _index, subscription in ipairs(subscriptions) do
         items[#items + 1] = {
             text = subscription.title,
-            help_text = describe(subscription),
+            help_text = describe(subscription, self.library),
             subscription = subscription,
         }
     end
