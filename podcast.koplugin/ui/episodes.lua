@@ -9,10 +9,13 @@ dismiss it. It also caps the episode count: a 2983-episode feed serialized back
 across the process boundary would be slow for no purpose, since nobody scrolls
 that far.
 
-**Downloads are dismissable, and dismissing is safe.** The subprocess is killed
-with SIGKILL, which leaves a partial file on disk -- and that is exactly what
-`net/fetch.lua` resumes from on the next attempt. Cancelling a 200 MB download
-at 90% costs nothing.
+**Downloads go through the download queue.** "Download" puts the episode
+first in the queue (`Queue.download_now`) and, when the network is up, starts
+the queue's background run, so nothing modal covers the list: the row shows
+the download growing, a failure is retried on the next connection, and
+"Cancel download" kills the subprocess and keeps the partial file that
+`net/fetch.lua` resumes from. Offline, the button says "Download on next
+connect" and does exactly that.
 ]]
 
 local ButtonDialog = require("ui/widget/buttondialog")
@@ -47,7 +50,6 @@ function Episodes.new(opts)
         subscription = opts.subscription,
         get_player = opts.get_player,
         on_play = opts.on_play,
-        sweep = opts.sweep,
         start_queue = opts.start_queue,
         fetch = Fetch.new(nil, { user_agent = opts.user_agent }),
         cache_dir = opts.cache_dir,
@@ -63,6 +65,7 @@ local function show_error(message)
 end
 
 function Episodes:_close_menu()
+    self:_stop_watching()
     if self.menu then
         UIManager:close(self.menu)
         self.menu = nil
@@ -91,10 +94,24 @@ function Episodes:_describe(episode)
     local progress = Queue.progress()
     if self.library:is_downloaded(episode) then
         parts[#parts + 1] = _("downloaded")
-    elseif progress and progress.feed_url == episode.feed_url and progress.guid == episode.guid then
-        parts[#parts + 1] = string.format(_("downloading, %.1f MB"), progress.bytes / 1048576)
+    elseif Queue.is_downloading(episode) then
+        -- The advertised size is only a guide: past it, show bytes alone.
+        local total = progress.total
+        if total and total > 0 and progress.bytes <= total then
+            parts[#parts + 1] = string.format(_("downloading, %d%% of %.1f MB"),
+                math.floor(progress.bytes / total * 100), total / 1048576)
+        else
+            parts[#parts + 1] = string.format(_("downloading, %.1f MB"), progress.bytes / 1048576)
+        end
     elseif Queue.contains(self.library, episode) then
-        parts[#parts + 1] = _("queued")
+        local _index, entry = Queue.find(self.library, episode)
+        if entry.failed then
+            parts[#parts + 1] = _("download failed")
+        elseif entry.attempts > 0 then
+            parts[#parts + 1] = _("queued, retrying")
+        else
+            parts[#parts + 1] = _("queued")
+        end
     elseif episode.size then
         parts[#parts + 1] = string.format("%.0f MB", episode.size / 1048576)
     end
@@ -210,9 +227,11 @@ function Episodes:_show_list(feed)
             end
             return true
         end,
-        close_callback = function() self.menu = nil end,
+        close_callback = function() self:_stop_watching() self.menu = nil end,
     }
     UIManager:show(self.menu)
+    -- Opened while the queue is downloading: follow it.
+    if Queue.is_running() then self:_watch(feed) end
 end
 
 --- Rebuilds the list in place so a download or a position change is visible
@@ -228,71 +247,99 @@ function Episodes:_refresh_list(feed, focus_guid)
     self.menu:switchItemTable(nil, items, focus_index)
 end
 
+--- Downloads `episode` through the download queue. With the network up it
+-- goes first in line and the run starts now; offline it joins the end of the
+-- queue, in the order chosen, for the next connection. Nothing modal: the
+-- list follows the download as it grows (`_watch`).
 function Episodes:_download(episode, feed)
-    local path = self.library:episode_path(episode)
-    local download_dir = self.library.download_dir
-    local url = episode.url
-    local transcript = episode.transcript
-    local chapters = episode.chapters
-    local stem = path:gsub("%.[%w]+$", "")
-    local fetch_kind = self.fetch.kind
-    local user_agent = self.fetch.user_agent
-
-    NetworkMgr:runWhenOnline(function()
-        Trapper:wrap(function()
-            local message = _("Downloading…\n\n") .. episode.title ..
-                _("\n\nTap to cancel. A cancelled download resumes where it stopped.")
-
-            local completed, result = Trapper:dismissableRunInSubprocess(function()
-                local lfs = require("libs/libkoreader-lfs")
-                if lfs.attributes(download_dir, "mode") ~= "directory" then
-                    lfs.mkdir(download_dir)
-                end
-                local ChildFetch = require("net.fetch")
-                local fetch = ChildFetch.new(fetch_kind, { user_agent = user_agent })
-                local size, err = fetch:download(url, path)
-                if err then return { size = size, error = tostring(err) } end
-                -- The transcript comes along with the audio. Failing to get it
-                -- does not fail the download.
-                local transcript_path
-                if transcript then
-                    transcript_path = require("feed.transcript").fetch(fetch, transcript, stem)
-                end
-                -- Chapters likewise: the feed's, else the MP3's own frames.
-                local chapters_path = require("feed.chapters").for_download(fetch, chapters, path, stem)
-                return { size = size, transcript_path = transcript_path, chapters_path = chapters_path }
-            end, message)
-
-            if not completed then
-                -- Dismissed: the partial file is deliberately left in place.
-                show_error(_("Download cancelled. It will resume where it stopped."))
-                return
-            end
-            if not result or result.error then
-                show_error(_("Download failed.\n\n") ..
-                    tostring(result and result.error or "unknown error"))
-                return
-            end
-
-            self.library:mark_downloaded(episode, path, result.size)
-            if result.transcript_path then
-                self.library:mark_transcript(episode, result.transcript_path)
-            end
-            if result.chapters_path then
-                self.library:mark_chapters(episode, result.chapters_path)
-            end
-            -- Downloaded by hand: the queue has nothing left to do for it.
-            Queue.remove_episode(self.library, episode)
-            self.library:save()
+    local online = NetworkMgr:isConnected() and self.start_queue ~= nil
+    local ok, why
+    if online then
+        ok, why = Queue.download_now(self.library, episode)
+    elseif Queue.contains(self.library, episode) then
+        ok = true
+    else
+        ok, why = Queue.add(self.library, episode)
+    end
+    if not ok then
+        show_error(({
+            full = _("The download queue is full."),
+            downloaded = _("This episode is already downloaded."),
+        })[why] or _("This episode cannot be downloaded."))
+        return
+    end
+    self.library:save()
+    if online then
+        local was_running = Queue.is_running()
+        self.start_queue()
+        if was_running and not Queue.is_downloading(episode) then
             UIManager:show(InfoMessage:new{
-                text = string.format(_("Downloaded %.1f MB."), result.size / 1048576),
-                timeout = 3,
+                text = _("Downloading next, after the episode downloading now."),
+                timeout = 2,
             })
-            -- A new download can put the show over its retention cap.
-            if self.sweep then self.sweep() end
-            self:_refresh_list(feed, episode.guid)
-        end)
-    end)
+        end
+    else
+        UIManager:show(InfoMessage:new{
+            text = _("Queued. It downloads as soon as the Wi-Fi is on."),
+            timeout = 2,
+        })
+    end
+    if feed then
+        self:_refresh_list(feed, episode.guid)
+        if Queue.is_running() then self:_watch(feed) end
+    end
+end
+
+--- Takes `episode` out of the download queue, stopping its download if it is
+-- the one running. The partial file stays, and a later download resumes it.
+function Episodes:_cancel_download(episode, feed)
+    local index = Queue.find(self.library, episode)
+    if index then
+        Queue.cancel(self.library, index)
+        self.library:save()
+    end
+    if feed then self:_refresh_list(feed, episode.guid) end
+end
+
+--- Seconds between repaints of the list while the queue downloads.
+Episodes.WATCH_INTERVAL = 5
+
+--- What the rows say, as one string: a repaint is only worth it, on e-ink,
+-- when this changes.
+local function fingerprint(items)
+    local parts = {}
+    for index, item in ipairs(items) do parts[index] = (item.text or "") .. "\0" .. (item.help_text or "") end
+    return table.concat(parts, "\1")
+end
+
+--- Repaints the list every WATCH_INTERVAL seconds while the queue runs, when
+-- what it shows has changed, and once more when the run ends. Stops when the
+-- list closes.
+function Episodes:_watch(feed)
+    self:_stop_watching()
+    self._watch_tick = function()
+        if not self.menu then return end
+        local items = self:_items(feed)
+        local current = fingerprint(items)
+        if current ~= self._watch_fingerprint then
+            self._watch_fingerprint = current
+            self.menu:switchItemTable(nil, items, -1)
+        end
+        if Queue.is_running() then
+            UIManager:scheduleIn(Episodes.WATCH_INTERVAL, self._watch_tick)
+        else
+            self._watch_tick = nil
+        end
+    end
+    self._watch_fingerprint = self.menu and fingerprint(self:_items(feed)) or nil
+    UIManager:scheduleIn(Episodes.WATCH_INTERVAL, self._watch_tick)
+end
+
+function Episodes:_stop_watching()
+    if self._watch_tick then
+        UIManager:unschedule(self._watch_tick)
+        self._watch_tick = nil
+    end
 end
 
 function Episodes:_play(episode, resume)
@@ -364,30 +411,50 @@ function Episodes:_show_transcript(episode)
     })
 end
 
---- Adds the episode to the download queue, or takes it out. Adding starts the
--- queue straight away when the network is already up.
-function Episodes:_toggle_queued(episode, feed)
-    if Queue.contains(self.library, episode) then
-        local index = Queue.find(self.library, episode)
-        Queue.cancel(self.library, index)
-        self.library:save()
-    else
-        local ok, why = Queue.add(self.library, episode)
-        if not ok then
-            show_error(({
-                full = _("The download queue is full."),
-                downloaded = _("This episode is already downloaded."),
-            })[why] or _("This episode cannot be queued."))
-            return
+--- The download row of an episode's actions, which says what it will do:
+--
+--   downloaded                   Delete download
+--   downloading now              Cancel download (the partial file stays)
+--   queued, network up           Download now (first in line, starts now)
+--   queued, offline              Remove from download queue
+--   neither, network up          Download (starts now)
+--   neither, offline             Download on next connect
+function Episodes:_download_row(episode, feed, downloaded, close)
+    local online = NetworkMgr:isConnected()
+    local queued = Queue.contains(self.library, episode)
+    local text, action
+    if downloaded then
+        text = _("Delete download")
+        action = function()
+            UIManager:show(ConfirmBox:new{
+                text = _("Delete the downloaded audio for this episode?"),
+                ok_text = _("Delete"),
+                ok_callback = function()
+                    self.library:forget_download(episode)
+                    self.library:save()
+                    self:_refresh_list(feed, episode.guid)
+                end,
+            })
         end
-        self.library:save()
-        UIManager:show(InfoMessage:new{
-            text = _("Queued. It downloads the next time the Wi-Fi is on."),
-            timeout = 2,
-        })
-        if NetworkMgr:isConnected() and self.start_queue then self.start_queue() end
+    elseif Queue.is_downloading(episode) then
+        text = _("Cancel download")
+        action = function() self:_cancel_download(episode, feed) end
+    elseif queued and not online then
+        text = _("Remove from download queue")
+        action = function() self:_cancel_download(episode, feed) end
+    else
+        text = online and (queued and _("Download now") or _("Download")) or _("Download on next connect")
+        action = function() self:_download(episode, feed) end
     end
-    if feed then self:_refresh_list(feed, episode.guid) end
+    return {
+        {
+            text = text,
+            callback = function()
+                close()
+                action()
+            end,
+        },
+    }
 end
 
 function Episodes:_show_actions(episode, feed)
@@ -410,27 +477,7 @@ function Episodes:_show_actions(episode, feed)
                 end,
             },
         },
-        {
-            {
-                text = downloaded and _("Delete download") or _("Download"),
-                callback = function()
-                    close()
-                    if downloaded then
-                        UIManager:show(ConfirmBox:new{
-                            text = _("Delete the downloaded audio for this episode?"),
-                            ok_text = _("Delete"),
-                            ok_callback = function()
-                                self.library:forget_download(episode)
-                                self.library:save()
-                                self:_refresh_list(feed, episode.guid)
-                            end,
-                        })
-                    else
-                        self:_download(episode, feed)
-                    end
-                end,
-            },
-        },
+        self:_download_row(episode, feed, downloaded, close),
         {
             {
                 text = played and _("Mark unplayed") or _("Mark played"),
@@ -468,14 +515,16 @@ function Episodes:_show_actions(episode, feed)
         })
     end
 
-    if not downloaded then
-        local queued = Queue.contains(self.library, episode)
+    if not downloaded and Queue.contains(self.library, episode)
+        and not Queue.is_downloading(episode) and NetworkMgr:isConnected() then
+        -- Waiting in the queue with the network up: the row above offers to
+        -- download it now, so offer taking it out here.
         table.insert(buttons, 3, {
             {
-                text = queued and _("Remove from download queue") or _("Download on next connect"),
+                text = _("Remove from download queue"),
                 callback = function()
                     close()
-                    self:_toggle_queued(episode, feed)
+                    self:_cancel_download(episode, feed)
                 end,
             },
         })

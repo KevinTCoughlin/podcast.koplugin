@@ -129,6 +129,16 @@
   `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed
+- The Download button on an episode goes through the download queue's
+  background runner instead of Trapper's modal subprocess. With the network
+  up it puts the episode first and starts the run at once; offline it reads
+  "Download on next connect" and queues the episode. The episode list
+  repaints every five seconds while the queue downloads, when a row has
+  changed, showing "downloading, 42% of 28.1 MB", so the download no longer
+  blocks the list or shows no progress. "Cancel download" stops it and keeps
+  the partial file; a failure is retried on the next connection, as for any
+  queued episode. `Queue.download_now` puts an episode first and clears its
+  failures.
 - Every plugin instance (the file manager's, and each document's) shares one
   library object, so work that finishes in the background after the instance
   that started it has closed cannot be overwritten by a stale copy.
@@ -140,6 +150,17 @@
   asks for it. Download file names gain a short per-feed prefix.
 
 ### Fixed
+- Retention could delete episodes a download-queue run had only just
+  brought, before they were played: with more episodes of one show queued
+  than "keep the latest N", the sweep at the end of the run deleted the
+  oldest of them. A download that has not been started (not played, no
+  saved position) is now *fresh* for a week after it was downloaded, and
+  while fresh it is neither counted by the cap nor deleted. Starting it, or
+  the week passing, makes it count like any other download. A download time
+  more than a week in the future is not fresh, so a wrong clock cannot pin a
+  file. The `retention` fuzz target checks that a fresh download is never
+  deleted and that the cap deletes no more than it has to.
+
 Found by fuzzing the parsers, the library and the vendored mpv control script.
 - Download file names also carry a tag of the whole guid. Sanitising and
   truncating made "日本" and "中国", "ep/1" and "ep?1", and long guids sharing

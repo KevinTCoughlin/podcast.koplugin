@@ -245,6 +245,85 @@ describe("Retention cap", function()
     end)
 end)
 
+describe("Retention and fresh downloads", function()
+    it("never deletes a download nobody has started in its first week", function()
+        local library = fresh_library()
+        for number = 1, 5 do download(library, number, { downloaded_at = NOW - number * 3600 }) end
+        enable(library, 2, 0)
+        local result = Retention.sweep(library, { now = NOW })
+        assert_.len(0, result.deleted)
+        assert_.equal("g1 g2 g3 g4 g5", kept(library))
+        -- A week on, they count, and the cap keeps the newest two.
+        Retention.sweep(library, { now = NOW + Retention.FRESH_DAYS * DAY })
+        assert_.equal("g1 g2", kept(library))
+    end)
+
+    it("keeps a whole queue run of one show bigger than the cap, and still thins stale ones", function()
+        local Background = require("background")
+        local Queue = require("queue")
+        local library = fresh_library()
+        -- Three old downloads nobody played, from before the run.
+        download(library, 1)
+        download(library, 2)
+        download(library, 0)
+        enable(library, 2, 7)
+        local fetch = { download = function(_self, url, path)
+            local handle = assert(io.open(path, "wb"))
+            handle:write(url)
+            handle:close()
+            return #url
+        end }
+        for number = 3, 7 do
+            Queue.add(library, { guid = "g" .. number, feed_url = FEED, title = "Episode " .. number,
+                url = "http://x.example/" .. number .. ".mp3" })
+        end
+        local swept
+        Queue.start(library, { run = Background.run_inline, fetch = fetch, sweep = function()
+            swept = Retention.sweep(library, { protected = Queue.protected(library) })
+        end })
+        -- The run's sweep thinned the stale downloads to the cap of two, and
+        -- took none of the five it brought, although five is more than two.
+        assert_.len(1, swept.deleted)
+        assert_.equal("g0", swept.deleted[1].guid)
+        assert_.equal("g1 g2 g3 g4 g5 g6 g7", kept(library))
+    end)
+
+    it("does not delete a started episode in favour of fresh ones", function()
+        local library = fresh_library()
+        -- The oldest of a batch, started; the rest of the batch untouched.
+        download(library, 1, { downloaded_at = NOW - 3 * DAY, position = 300 })
+        for number = 2, 5 do download(library, number, { downloaded_at = NOW - 3 * DAY + number }) end
+        enable(library, 2, false)
+        assert_.len(0, Retention.sweep(library, { now = NOW }).deleted)
+        assert_.equal("g1 g2 g3 g4 g5", kept(library))
+    end)
+
+    it("counts a download once it is started, or once marked played", function()
+        local library = fresh_library()
+        download(library, 1, { downloaded_at = NOW - DAY, played = true, played_at = NOW })
+        download(library, 2, { downloaded_at = NOW - DAY + 1, position = 30 })
+        download(library, 3, { downloaded_at = NOW - DAY + 2 })
+        download(library, 4, { downloaded_at = NOW - DAY + 3 })
+        enable(library, 1, false)
+        -- g1 (played) and g2 (started) are counted, g3 and g4 are fresh and
+        -- not. Of the counted two, the cap of one keeps the newer, g2.
+        local result = Retention.sweep(library, { now = NOW })
+        assert_.len(1, result.deleted)
+        assert_.equal("g1", result.deleted[1].guid)
+        assert_.equal("g2 g3 g4", kept(library))
+    end)
+
+    it("does not let a wrong clock pin a download", function()
+        local library = fresh_library()
+        download(library, 1, { downloaded_at = NOW + 400 * DAY })
+        download(library, 2, { downloaded_at = NOW - 30 * DAY })
+        download(library, 3, { downloaded_at = NOW - 29 * DAY })
+        enable(library, 1, false)
+        Retention.sweep(library, { now = NOW })
+        assert_.equal("g1", kept(library))
+    end)
+end)
+
 describe("Retention stays inside the download folder", function()
     it("knows what is inside", function()
         local library = fresh_library()

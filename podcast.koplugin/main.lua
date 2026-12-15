@@ -362,7 +362,6 @@ function Podcasts:_show_new_episodes()
         subscription = { title = _("New episodes") },
         get_player = function() return self:_get_player() end,
         on_play = function(episode) self.playing_episode = episode end,
-        sweep = function() return self:_sweep() end,
         start_queue = function() return self:_start_queue() end,
         user_agent = USER_AGENT,
         inbox = true,

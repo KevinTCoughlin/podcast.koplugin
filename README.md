@@ -54,7 +54,11 @@ all**, so importing fifty shows does not hold the Wi-Fi on for minutes.
 from filling up: keep the latest N downloads of each show, and delete played
 episodes a set number of days after you finish them. The episode playing is
 never deleted, and a partly played one only goes when it is the oldest
-download of a show over its cap; the full policy is at the top of
+download of a show over its cap. A download you have not started yet does not
+count toward the cap for its first week, so a download-queue run that brings
+more episodes of a show than N keeps every one until you have had a chance to
+play it; after that week it counts like any other, and starting it counts it
+at once. The full policy is at the top of
 [`retention.lua`](podcast.koplugin/retention.lua). It never deletes anything
 outside the download folder.
 
@@ -105,11 +109,16 @@ refreshed 24, failed 0, new 3
   new: Planet Money: The Domino’s Pizza Tracker Theory of Everything
 ```
 
-**Download on next connect** queues an episode instead of asking for the
-Wi-Fi, since an e-reader is usually offline when you pick one. When the
-network next comes up the queue downloads its episodes one at a time, in the
-background, with their transcripts; **Download queue** shows each one growing,
-and reorders or cancels them. A failed download is tried again on the next
+**Downloads run in the background, through one queue.** With the Wi-Fi on,
+**Download** on an episode starts at once, first in line, and the episode list
+shows it growing ("downloading, 42% of 28.1 MB") while you carry on; nothing
+modal covers the list, and **Cancel download** keeps the partial file for
+next time. Offline, the same button reads **Download on next connect** and
+queues the episode instead of asking for the Wi-Fi, since an e-reader is
+usually offline when you pick one. When the network next comes up the queue
+downloads its episodes one at a time, in the background, with their
+transcripts and chapters; **Download queue** shows each one growing, and
+reorders or cancels them. A failed download is tried again on the next
 connection, up to five times. Auto-delete never touches a queued episode.
 
 ```console
@@ -186,9 +195,10 @@ rather than appending onto a stale prefix.
 
 **Feeds and downloads run in a subprocess.** `Trapper:dismissableRunInSubprocess`
 forks, so parsing a multi-megabyte feed cannot freeze the reader and the user
-can cancel. Dismissing SIGKILLs the child — which for a download leaves the
-partial file that `net/fetch.lua` resumes from, so cancelling at 90 % costs
-nothing.
+can cancel. Downloads go through the queue's own runner (`background.lua`),
+which forks the same way but shows nothing and captures no taps. Cancelling
+SIGKILLs the child — which for a download leaves the partial file that
+`net/fetch.lua` resumes from, so cancelling at 90 % costs nothing.
 
 **Advertised metadata is not trusted.** Real feeds get it wrong: one episode in
 our test set advertises 17 MB and 18:05 but is actually 19.8 MB and 21:39.
@@ -200,10 +210,10 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 314 unit tests, dependency-free runner
+just test              # 323 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 37 widget checks
+just emulator-smoke    # load into real KOReader, assert 39 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
@@ -212,8 +222,9 @@ just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 
 `just fuzz [iterations] [seed] [target]` mutates real-shaped feeds, OPML files,
 transcripts, chapters and ID3 tags, and checks properties (never raises, only http(s) feed URLs, export then
-import gives the same list back, retention never deletes the playing episode
-or anything outside the download folder, auto-refresh keeps to its per-show
+import gives the same list back, retention never deletes the playing episode,
+a download nobody has started in its first week, or anything outside the
+download folder, and deletes no more than the cap needs, auto-refresh keeps to its per-show
 cap and never lists an episode twice, a saved queue reads back well formed
 and unchanged, an intact ID3 tag gives back exactly the chapters it was
 built with, no case slower than half a second). Every case
