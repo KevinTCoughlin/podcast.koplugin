@@ -1077,6 +1077,140 @@ UIManager:scheduleIn(1, function()
         assert(ok, err)
     end)
 
+    -- Search by show name. The directory is pointed at a server on
+    -- 127.0.0.1 that answers like the iTunes Search API: the real API is
+    -- never asked, here or in the specs.
+    local search = {}
+    step("Search for a podcast: results, subscribing, and what goes wrong", function()
+        local Directory = require("net.directory")
+        local Search = require("ui/search")
+        local gettext = require("gettext")
+        local found = assert(Directory.parse([[{"resultCount":2,"results":[
+            {"kind":"podcast","collectionName":"Smoke Show","artistName":"Tester",
+             "feedUrl":"]] .. FEED_URL .. [[","trackCount":42,"primaryGenreName":"Comedy"},
+            {"kind":"podcast","collectionName":"Another Show","artistName":"Someone",
+             "feedUrl":"https://example.org/another.xml","trackCount":7,"primaryGenreName":"News"}]}]]))
+        local subscribed_to
+        local searcher = Search.new{ library = library, user_agent = "podcast.koplugin-smoke/0.1",
+            subscribe = function(url) subscribed_to = url end }
+        local shown
+        local real_show = UIManager.show
+        UIManager.show = function(manager, widget, ...)
+            shown = widget
+            return real_show(manager, widget, ...)
+        end
+        local ok, err = pcall(function()
+            local menu = assert(searcher:show_results("show", { results = found }), "no results list")
+            assert(#menu.item_table == 2, "rows: " .. #menu.item_table)
+            assert(menu.item_table[1].text == "Smoke Show")
+            -- Already subscribed (the library above has it), and says so.
+            assert(menu.item_table[1].help_text:find(gettext("subscribed"), 1, true), menu.item_table[1].help_text)
+            assert(menu.item_table[2].help_text:find("Someone", 1, true)
+                and menu.item_table[2].help_text:find("7 episodes", 1, true), menu.item_table[2].help_text)
+            menu:onMenuSelect(menu.item_table[1])
+            assert(shown and shown.text and shown.text:find("Already subscribed", 1, true), "no already-subscribed note")
+            UIManager:close(shown)
+            menu:onMenuSelect(menu.item_table[2])
+            assert(shown and shown.ok_callback, "no confirmation before subscribing")
+            shown.ok_callback()
+            assert(subscribed_to == "https://example.org/another.xml", "subscribed to " .. tostring(subscribed_to))
+            assert(searcher.menu == nil, "the results stayed open after subscribing")
+
+            for kind, needle in pairs({ none = "No podcasts found", rate_limited = "20 searches a minute",
+                garbled = "could not be read", network = "Could not reach" }) do
+                shown = nil
+                local result = kind == "none" and { results = {} } or { error = "x", kind = kind }
+                assert(searcher:show_results("nothing", result) == nil, kind .. " made a list")
+                assert(shown and shown.text and shown.text:find(needle, 1, true), kind .. ": " .. tostring(shown and shown.text))
+                UIManager:close(shown)
+            end
+
+            -- "Add a podcast" takes a show's name and searches for it.
+            local subscriptions = Subscriptions.new{ library = library, user_agent = "podcast.koplugin-smoke/0.1",
+                get_player = function() return player end }
+            local searched
+            subscriptions.search = function(_self, text) searched = text end
+            for _, case in ipairs({ { "  planet money  ", "planet money" }, { "99% Invisible", "99% Invisible" } }) do
+                subscriptions:add()
+                local dialog = shown
+                dialog:setInputText(case[1])
+                dialog.buttons[1][2].callback()
+                assert(searched == case[2], "searched for " .. tostring(searched))
+            end
+            searched = nil
+            subscriptions:add()
+            shown:setInputText("feeds.example.org/podcast.xml")
+            shown.buttons[1][2].callback()
+            assert(searched == nil, "a bare host was searched for")
+            assert(shown and shown.text and shown.text:find("http://", 1, true), "no hint for a bare host")
+            UIManager:close(shown)
+        end)
+        UIManager.show = real_show
+        assert(ok, err)
+
+        local Podcasts = require("main")
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        local menu_items = {}
+        plugin:addToMainMenu(menu_items)
+        local entry
+        for _, sub in ipairs(menu_items.podcasts.sub_item_table) do
+            if sub.text == gettext("Search for a podcast") then entry = sub end
+        end
+        assert(entry and entry.callback, "no Search for a podcast in the menu")
+    end)
+
+    step("a search runs in a subprocess against a stand-in directory", function()
+        local Directory = require("net.directory")
+        local NetworkMgr = require("ui/network/manager")
+        local Search = require("ui/search")
+        local socket = require("socket")
+        local ffiutil = require("ffi/util")
+        local server = assert(socket.bind("127.0.0.1", 0))
+        local _ip, port = server:getsockname()
+        search.server_pid = ffiutil.runInSubProcess(function()
+            server:settimeout(60)
+            local client = server:accept()
+            if not client then return end
+            client:settimeout(10)
+            local request = client:receive("*l") or ""
+            repeat local line = client:receive("*l") until not line or line == ""
+            -- The answer names the term it was asked for, so the step can
+            -- check the request carried it.
+            local term = (request:match("[?&]term=([^&%s]*)") or ""):gsub("+", " ")
+            local body = '{"resultCount":1,"results":[{"kind":"podcast","collectionName":"Found: ' .. term ..
+                '","artistName":"Stand-in","feedUrl":"https://example.org/found.xml","trackCount":3}]}'
+            client:send("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: " .. #body ..
+                "\r\nConnection: close\r\n\r\n" .. body)
+            client:close()
+        end)
+        server:close()
+        assert(search.server_pid, "could not start the stand-in directory")
+        search.endpoint = Directory.ENDPOINT
+        Directory.ENDPOINT = "http://127.0.0.1:" .. port .. "/search"
+        search.run_when_online = NetworkMgr.runWhenOnline
+        NetworkMgr.runWhenOnline = function(_self, callback) callback() end
+        search.searcher = Search.new{ library = library, user_agent = "podcast.koplugin-smoke/0.1",
+            subscribe = function() end }
+        search.searcher:run("smoke test")
+    end)
+
+    step_when("the search lists what the directory answered", function()
+        return search.searcher and search.searcher.menu
+    end, function()
+        local NetworkMgr = require("ui/network/manager")
+        local ffiutil = require("ffi/util")
+        require("net.directory").ENDPOINT = search.endpoint
+        NetworkMgr.runWhenOnline = search.run_when_online
+        if search.server_pid then
+            ffiutil.terminateSubProcess(search.server_pid)
+            ffiutil.isSubProcessDone(search.server_pid, true)
+        end
+        local rows = search.searcher.menu.item_table
+        assert(#rows == 1 and rows[1].text == "Found: smoke test", "rows: " .. tostring(rows[1] and rows[1].text))
+        assert(rows[1].help_text:find("Stand-in", 1, true), rows[1].help_text)
+        search.searcher:close()
+    end, 30)
+
     step("plugin instantiates and registers a menu", function()
         local Podcasts = require("main")
         local registered

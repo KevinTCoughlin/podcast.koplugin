@@ -44,6 +44,35 @@ saved position: 0:19
 Subscribe → refresh → list → download (resumable) → play from disk → position
 tracked and persisted → resume where you stopped.
 
+**Search for a podcast** (Tools → Podcasts) finds a show by name, so you need
+not paste a feed URL; typing a name rather than a URL into **Add a podcast**
+searches too. Results are plain rows of title, author, genre and episode
+count, with no artwork to load. Tapping one asks, then subscribes the same way
+a pasted URL does, which fetches the feed and checks it has audio.
+
+```console
+$ bin/kopod search planet money --limit 2
+  1. Planet Money
+     NPR  ·  Business  ·  712 episodes
+     https://feeds.npr.org/510289/podcast.xml
+  2. The Indicator from Planet Money
+     NPR  ·  Business  ·  1170 episodes
+     https://feeds.npr.org/510325/podcast.xml
+$ bin/kopod search planet money --subscribe 1
+```
+
+The directory is Apple's [iTunes Search
+API](https://performance-partners.apple.com/search-api), because it needs no
+key or account and returns each show's RSS feed URL; Podcast Index needs a
+signed key and secret in every request. Apple's documentation limits it to
+**about 20 calls a minute** (subject to change); past that it refuses, and the
+plugin says so and asks you to try again in a minute. One search is one call,
+and nothing searches without being asked. Its terms are written for
+promoting store content, and ask that results not be cached; the plugin keeps
+nothing from a search except the feed you subscribe to, and shows no artwork
+or previews. The specs and the emulator smoke test never call it: they answer
+from a fake fetch or a stand-in server on 127.0.0.1.
+
 Coming from another app? **Import OPML** (Tools → Podcasts) takes the export
 every podcast app can write, picked with KOReader's own file chooser, and
 **Export OPML** writes `podcasts.opml` into a folder you choose. Import fetches
@@ -165,6 +194,7 @@ podcast.koplugin/
   main.lua           menu wiring
   ui/
     subscriptions.lua  the show list, add-by-URL, refresh-all
+    search.lua         search by show name, and subscribe from the results
     episodes.lua       episode list, download and playback actions
     nowplaying.lua     transport, seek, chapters, position, transcript line
     scrubber.lua       the tap-to-seek bar on now playing
@@ -179,6 +209,7 @@ podcast.koplugin/
     id3.lua          ID3v2 CHAP/CTOC chapter frames from a downloaded MP3
     datetime.lua     RFC 822 / RFC 3339 dates, iTunes durations
   net/fetch.lua      feed GET, and resumable episode download
+  net/directory.lua  the iTunes Search API: search URL, bounded JSON reading
   library.lua        subscriptions + per-episode state, as a Lua literal
   retention.lua      auto-delete: keep the latest N, delete played after D days
   autorefresh.lua    refresh on NetworkConnected; what is new since last time
@@ -225,10 +256,10 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 336 unit tests, dependency-free runner
+just test              # 350 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 39 widget checks
+just emulator-smoke    # load into real KOReader, assert 42 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
@@ -236,12 +267,13 @@ just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 ```
 
 `just fuzz [iterations] [seed] [target]` mutates real-shaped feeds, OPML files,
-transcripts, chapters, ID3 tags and typed times, and checks properties (never raises, only http(s) feed URLs, export then
+transcripts, chapters, ID3 tags, podcast-directory answers and typed times, and checks properties (never raises, only http(s) feed URLs, export then
 import gives the same list back, retention never deletes the playing episode,
 a download nobody has started in its first week, or anything outside the
 download folder, and deletes no more than the cap needs, auto-refresh keeps to its per-show
 cap and never lists an episode twice, the scrubber only ever seeks inside the
-episode and snaps only onto a nearby chapter start, a saved queue reads back well formed
+episode and snaps only onto a nearby chapter start, a directory search gives
+only clean http(s) feeds once each, a saved queue reads back well formed
 and unchanged, an intact ID3 tag gives back exactly the chapters it was
 built with, no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.

@@ -7,6 +7,7 @@ KOReader, so the whole subscribe → refresh → download → play path can be b
 and debugged on a desktop.
 
     bin/kopod add https://feeds.npr.org/510289/podcast.xml
+    bin/kopod search planet money [--subscribe 1]
     bin/kopod list
     bin/kopod episodes 1
     bin/kopod download 1 1
@@ -39,6 +40,7 @@ local AutoRefresh = require("autorefresh")
 local Background = require("background")
 local Chapters = require("feed.chapters")
 local DateTime = require("feed.datetime")
+local Directory = require("net.directory")
 local FeedCache = require("net.feedcache")
 local Fetch = require("net.fetch")
 local Library = require("library")
@@ -197,6 +199,28 @@ if command == "add" then
     library:save()
     print(string.format("%s: %s", was_new and "subscribed" or "already subscribed",
         subscription.title))
+
+elseif command == "search" then
+    -- Apple's iTunes Search API: no key, about 20 searches a minute.
+    local term = table.concat(positional, " ", 2)
+    local results, err, kind = Directory.search(fetch, term, { limit = tonumber(flags.limit) })
+    if not results then die((kind == "empty" and "usage: kopod search <show name>") or err) end
+    if #results == 0 then print("no podcasts found for " .. term) end
+    for index, found in ipairs(results) do
+        local bits = {}
+        if found.author then bits[#bits + 1] = found.author end
+        if found.genre then bits[#bits + 1] = found.genre end
+        if found.episodes then bits[#bits + 1] = found.episodes .. " episodes" end
+        print(string.format("%3d. %s\n     %s\n     %s", index, found.title, table.concat(bits, "  ·  "), found.url))
+    end
+    local pick = flags.subscribe and tonumber(flags.subscribe)
+    if flags.subscribe then
+        local found = results[pick or 0] or die("no result " .. tostring(flags.subscribe))
+        local feed = load_feed(found.url, 1)
+        local subscription, was_new = library:subscribe(feed.url, feed.channel)
+        library:save()
+        print(string.format("%s: %s", was_new and "subscribed" or "already subscribed", subscription.title))
+    end
 
 elseif command == "remove" then
     local subscription = subscription_at(positional[2])
@@ -590,11 +614,12 @@ elseif command == "parse" then
     end
 
 else
-    print("usage: kopod <add|remove|list|refresh|episodes|download|play|resume|import|export|"
+    print("usage: kopod <add|search|remove|list|refresh|episodes|download|play|resume|import|export|"
         .. "retention|clean|transcript|autorefresh|new|queue|chapters|parse> [args]")
     print("flags: --limit N --seconds N --volume 0-100 --transport curl|koreader")
     print("       retention: --on --off --keep N --played-days N|never; clean: --dry-run;")
     print("       transcript, chapters: --at SECONDS; play, resume: --from 1:02:03|45|50%")
+    print("       search: --limit N --subscribe N")
     print("       autorefresh: --on --off --every HOURS --per-show N; autorefresh run [--force]")
     os.exit(command and 1 or 0)
 end

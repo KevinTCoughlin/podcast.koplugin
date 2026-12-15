@@ -122,6 +122,17 @@
   an ID3 tag is read frame header by frame header, skipping cover art and
   other frames without reading them, at most 2 MB in all. `kopod chapters`
   lists them.
+- Search by show name (Tools → Podcasts → Search for a podcast, typing a
+  name into "Add a podcast", and `kopod search`), through Apple's iTunes
+  Search API, which needs no key (`net/directory.lua`, `ui/search.lua`). The
+  search runs in a dismissable subprocess; results are rows of title,
+  author, genre and episode count, with no artwork; tapping one confirms and
+  subscribes through the usual path, and a show already subscribed says so.
+  No results, a rate limit (403 or 429: the API allows about 20 calls a
+  minute) and an answer that cannot be read each get their own message. The
+  answer is capped at 1 MB and read with the bounded JSON decoder; only
+  results with an http(s) feed URL are kept, cleaned as OPML titles are, one
+  per feed, at most 50.
 - A scrubber on now playing (`ui/scrubber.lua`, `scrub.lua`): a progress bar
   under the position, with chapter starts marked on it. Tapping it seeks to
   that point, and a tap within 1 % of the bar of a chapter mark lands on the
@@ -135,7 +146,8 @@
 - `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
   parser, OPML, transcripts, chapters (JSON and ID3), retention,
-  auto-refresh, the saved download queue and the scrubber (`just fuzz`, or
+  auto-refresh, the saved download queue, the scrubber and directory
+  search (`just fuzz`, or
   `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed

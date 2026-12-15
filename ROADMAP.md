@@ -54,9 +54,11 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
 
 ## v0.4 — discovery
 
-- [ ] Search by show name rather than pasting a feed URL
-      ([Podcast Index](https://podcastindex.org/) is free and open; the iTunes
-      Search API needs no key either)
+- [x] Search by show name rather than pasting a feed URL, through the
+      iTunes Search API (no key; about 20 calls a minute). Plain rows of
+      title, author, genre and episode count, no artwork; subscribing goes
+      through the usual path. [Podcast Index](https://podcastindex.org/) would
+      need a signed key and secret
 - [x] OPML import and export, so moving in and out is not a trap. Import
       picks a file with KOReader's file chooser and fetches nothing; nested
       outlines, `xmlUrl`/`url`, entities, BOMs, UTF-16 and duplicates handled
