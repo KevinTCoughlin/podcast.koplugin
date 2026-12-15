@@ -78,6 +78,21 @@ $ bin/kopod transcript 1 2 --at 754
 Guest: and that is the whole trick, really.
 ```
 
+**Auto-refresh on connect** (off by default) refreshes your shows when the
+Wi-Fi comes up for any reason, at most every few hours, and lists what is new
+under **New episodes**, a few per show. It never turns the Wi-Fi on itself and
+never puts anything over the page you are reading: the work runs in a
+background subprocess, and a small notification says how many episodes are
+new. Feeds go through the same episode cache as opening a show, so a feed
+that is still fresh costs no request at all.
+
+```console
+$ bin/kopod autorefresh --on --every 6 --per-show 3
+$ bin/kopod autorefresh run
+refreshed 24, failed 0, new 3
+  new: Planet Money: The Domino’s Pizza Tracker Theory of Everything
+```
+
 ```console
 $ bin/kopod import overcast.opml
 imported 23, already subscribed 1, skipped 0, duplicates 2
@@ -113,6 +128,8 @@ podcast.koplugin/
   net/fetch.lua      feed GET, and resumable episode download
   library.lua        subscriptions + per-episode state, as a Lua literal
   retention.lua      auto-delete: keep the latest N, delete played after D days
+  autorefresh.lua    refresh on NetworkConnected; what is new since last time
+  background.lua     subprocess work that neither blocks nor traps the UI
   koaudio/           ← vendored from shoutkit.koplugin (git subtree)
 ```
 
@@ -152,10 +169,10 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 246 unit tests, dependency-free runner
+just test              # 277 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 27 widget checks
+just emulator-smoke    # load into real KOReader, assert 31 widget checks
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
@@ -165,7 +182,8 @@ just vendor-koaudio    # pull koaudio updates from shoutkit.koplugin
 `just fuzz [iterations] [seed] [target]` mutates real-shaped feeds, OPML files
 and transcripts, and checks properties (never raises, only http(s) feed URLs, export then
 import gives the same list back, retention never deletes the playing episode
-or anything outside the download folder, no case slower than half a second). Every case
+or anything outside the download folder, auto-refresh keeps to its per-show
+cap and never lists an episode twice, no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.
 
 `just emulator-smoke` is the one that matters. Unit tests cannot catch a wrong

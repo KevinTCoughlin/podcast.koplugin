@@ -15,6 +15,11 @@ app or a hand-edited file wrote.
              outside the folder is removed, the playing episode survives, a
              partly played one goes only as the oldest past the cap, and a
              second sweep deletes nothing more
+  autorefresh mutated feeds and corrupt saved state (seen markers, new-episode
+             lists) through a refresh: lists stay within the per-show cap,
+             hold only well-formed episodes of subscribed shows, never repeat
+             one, survive a save and reload, and a second identical refresh
+             finds nothing new
 
 Inputs are seed documents put through random mutations (splices of XML
 fragments, entities, quotes, stray brackets, byte order marks, invalid UTF-8,
@@ -28,6 +33,7 @@ exact command that replays it. A short fixed slice runs in `just test`
     luajit tools/fuzz.lua [iterations] [seed] [target]
 ]]
 
+local AutoRefresh = require("autorefresh")
 local Library = require("library")
 local Opml = require("feed.opml")
 local Parser = require("feed.parser")
@@ -86,7 +92,10 @@ local TOKENS = {
     "<cite>", "</cite>", "<time>", "</time>", "<p>", "1e308", "-0", "0.0001",
 }
 
-local function mutate(r, document)
+--- `light` leaves out the rare huge repeat: for targets whose parsers the
+-- other targets already time, and which would otherwise spend their budget
+-- re-parsing.
+local function mutate(r, document, light)
     local operations = r.int(1, 6)
     for _ = 1, operations do
         local length = #document
@@ -107,7 +116,7 @@ local function mutate(r, document)
             document = document:sub(1, at - 1) .. byte .. document:sub(at + 1)
         elseif choice == 9 then
             -- Rare and large: one token many times over, for quadratic scans.
-            if r.chance(0.15) then
+            if r.chance(0.15) and not light then
                 local token = r.pick(TOKENS)
                 document = document:sub(1, at - 1) .. token:rep(r.int(2000, 20000)) ..
                     document:sub(at)
@@ -475,9 +484,162 @@ function targets.retention(r)
     end
 end
 
+local AUTO_FEEDS = { "https://a.example/feed", "https://b.example/feed", "http://c.example/rss" }
+
+--- A random saved value where a list of new episodes belongs.
+local function odd_inbox(r, url)
+    if r.chance(0.1) then return r.pick(ODD_VALUES) end
+    local list = {}
+    for index = 1, r.int(0, 8) do
+        if r.chance(0.1) then
+            list[index] = r.pick(ODD_VALUES)
+        else
+            list[index] = {
+                guid = r.chance(0.9) and ("g" .. r.int(1, 12)) or r.pick(ODD_VALUES),
+                url = r.chance(0.85) and ("https://x.example/" .. index .. ".mp3")
+                    or r.pick({ "javascript:x", "", "ftp://x/a.mp3", "https://", "https://a b/c" }),
+                title = r.chance(0.8) and r.pick({ "T", "\255\254", ("x"):rep(500), "a\0b" })
+                    or r.pick(ODD_VALUES),
+                published = r.chance(0.7) and r.int(0, 1800000000) or r.pick(ODD_VALUES),
+                feed_url = r.chance(0.8) and url or r.pick(AUTO_FEEDS),
+                transcript = r.chance(0.2) and { url = "https://x.example/t.vtt",
+                    kind = r.pick({ "vtt", "srt", "pdf", 1 }) } or nil,
+            }
+        end
+    end
+    return list
+end
+
+function targets.autorefresh(r)
+    local library = setmetatable({
+        download_dir = "/fuzz/podcasts",
+        data = { subscriptions = {}, episode_state = {}, episodes_by_feed = {}, new_episodes = {} },
+    }, Library)
+    local per_show = r.chance(0.1) and r.pick(ODD_VALUES) or r.int(1, 6)
+    library.data.settings = { auto_refresh = { enabled = true, per_show = per_show } }
+    local results = {}
+    for _, url in ipairs(AUTO_FEEDS) do
+        if r.chance(0.8) then
+            library.data.subscriptions[#library.data.subscriptions + 1] = {
+                url = url,
+                seen_until = r.chance(0.6) and (r.chance(0.8) and r.int(0, 1800000000) or r.pick(ODD_VALUES)) or nil,
+                seen_guids = r.chance(0.6) and (r.chance(0.8) and { "g1", "g2", r.pick(ODD_VALUES) }
+                    or r.pick(ODD_VALUES)) or nil,
+            }
+        end
+        if r.chance(0.6) then library.data.new_episodes[url] = odd_inbox(r, url) end
+        if r.chance(0.3) then
+            library.data.episodes_by_feed[url] = { g1 = { played = true }, g3 = { played = r.chance(0.5) } }
+        end
+    end
+    if r.chance(0.1) then library.data.new_episodes = r.pick(ODD_VALUES) end
+
+    -- One feed mutated, the others as written: three mutated feeds a case
+    -- would spend the half-second budget on parsing alone.
+    local bodies = {}
+    local mutated = r.int(1, #AUTO_FEEDS)
+    for index, url in ipairs(AUTO_FEEDS) do
+        if r.chance(0.85) then
+            bodies[url] = index == mutated and mutate(r, r.pick(FEED_SEEDS), true) or r.pick(FEED_SEEDS)
+        end
+    end
+    local cache = {
+        get = function(_self, _fetch, url)
+            if not bodies[url] then return nil, "connection refused", nil, {} end
+            local info = { url = url }
+            local body = bodies[url]
+            -- A permanent redirect lands on the other feed's document, as it
+            -- would: two URLs, one feed.
+            -- Only towards the first feed, which never moves itself: a real
+            -- chain of permanent redirects has an end.
+            local target = r.chance(0.1) and AUTO_FEEDS[1]
+            if target and target ~= url and bodies[target] then
+                info.moved_to, info.url, body = target, target, bodies[target]
+            end
+            if r.chance(0.2) then info.from_cache = r.pick({ "fresh", "revalidated" }) end
+            return body, nil, 200, info
+        end,
+        prune = function() end,
+    }
+    local request = AutoRefresh.request(library)
+    results = AutoRefresh.fetch_all(request, {}, cache)
+    local now = 1800000000
+    -- Only what a refresh reached is rewritten; the rest keeps whatever the
+    -- file said, which readers check for themselves.
+    local touched = {}
+    for _, subscription in ipairs(library:subscriptions()) do
+        local result = results[subscription.url]
+        if type(result) == "table" and result.episodes then touched[subscription] = true end
+    end
+    local summary = AutoRefresh.apply(library, results, now)
+    check(type(summary.new) == "table", "no summary")
+    check((library:auto_refresh().last_run == now) == (summary.refreshed > 0),
+        "last_run does not match whether anything was refreshed")
+
+    local cap = library:auto_refresh().per_show
+    local function check_lists(lib)
+        local subscribed = {}
+        for _, subscription in ipairs(lib:subscriptions()) do
+            subscribed[subscription.url] = true
+            if touched[subscription] then
+                check(subscription.seen_until == nil or finite(subscription.seen_until), "seen_until not finite")
+                check(type(subscription.seen_guids) == "table", "no seen guids after a refresh")
+                check(#subscription.seen_guids <= AutoRefresh.SEEN_GUIDS, "too many seen guids")
+                for _, guid in ipairs(subscription.seen_guids) do
+                    check(type(guid) == "string", "a seen guid that is not a string")
+                end
+            end
+            local list = lib:new_episodes(subscription.url)
+            check(#list <= cap, "more than per_show listed: " .. #list)
+            local guids = {}
+            for _, entry in ipairs(list) do
+                check(not guids[entry.guid], "listed twice: " .. entry.guid)
+                guids[entry.guid] = true
+                check(entry.feed_url == subscription.url, "listed under the wrong show")
+                check(entry.url:match("^https?://[^/%s]") and not entry.url:find("[%c ]"), "bad URL " .. entry.url)
+                check(#entry.title <= 300 and not entry.title:find("%c"), "bad title")
+                check(Xml.valid_utf8(entry.title) == entry.title, "invalid UTF-8 in a title")
+                check(not lib:is_played(entry), "a played episode is listed")
+            end
+        end
+        if type(lib.data.new_episodes) == "table" and summary.refreshed > 0 then
+            for url in pairs(lib.data.new_episodes) do
+                check(subscribed[url], "a list for a show not subscribed: " .. tostring(url))
+            end
+        end
+        return subscribed
+    end
+    check_lists(library)
+    for _, entry in ipairs(summary.new) do
+        local found = false
+        for _, listed in ipairs(library:new_episodes(entry.feed_url)) do
+            if listed.guid == entry.guid then found = true end
+        end
+        check(found, "reported new but not listed: " .. entry.guid)
+    end
+
+    -- Saved and read back, the lists are the same.
+    local chunk = loadstring("return " .. Library.serialize(library.data))
+    setfenv(chunk, {})
+    local reloaded = setmetatable({ download_dir = library.download_dir, data = chunk() }, Library)
+    reloaded.data.episode_state = reloaded.data.episode_state or {}
+    reloaded.data.episodes_by_feed = reloaded.data.episodes_by_feed or {}
+    local before, after = library:new_episodes(), reloaded:new_episodes()
+    check(#before == #after, "a reload changed the lists")
+    for index, entry in ipairs(before) do
+        check(after[index].guid == entry.guid and after[index].title == entry.title,
+            "a reload changed an entry")
+    end
+
+    -- The same results again: nothing is new.
+    local again = AutoRefresh.apply(library, results, now)
+    check(#again.new == 0, "a second identical refresh found new episodes")
+    check_lists(library)
+end
+
 Fuzz.targets = targets
 
-local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "retention" }
+local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "retention", "autorefresh" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

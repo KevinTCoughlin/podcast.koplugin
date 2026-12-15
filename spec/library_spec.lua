@@ -20,6 +20,20 @@ local function episode(overrides)
 end
 
 describe("Library.serialize", function()
+    it("writes NaN and infinity so that the file still loads", function()
+        local library, dir = fresh_library()
+        library:subscribe("http://x/feed.xml", { title = "Show" })
+        local subscription = library:find("http://x/feed.xml")
+        subscription.a, subscription.b, subscription.c = 0 / 0, math.huge, -math.huge
+        assert_.truthy(library:save())
+        local reloaded = Library.new{ path = dir .. "/library.lua" }
+        local again = reloaded:find("http://x/feed.xml")
+        assert_.truthy(again, "the library did not load")
+        assert_.truthy(again.a ~= again.a)
+        assert_.equal(math.huge, again.b)
+        assert_.equal(-math.huge, again.c)
+    end)
+
     it("round-trips through load()", function()
         local library, dir = fresh_library()
         library:subscribe("http://x/feed.xml", { title = "Show \"quoted\"", author = "A" })

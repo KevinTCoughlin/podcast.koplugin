@@ -33,7 +33,15 @@ local function serialize(value, depth)
     local value_type = type(value)
 
     if value_type == "string" then return string.format("%q", value) end
-    if value_type == "number" or value_type == "boolean" then return tostring(value) end
+    if value_type == "number" then
+        -- tostring gives "nan", "inf" and "-inf", which read back as a global
+        -- (nil) at best and, for "-inf", as an error that loses the whole file.
+        if value ~= value then return "0/0" end
+        if value == math.huge then return "1/0" end
+        if value == -math.huge then return "-1/0" end
+        return tostring(value)
+    end
+    if value_type == "boolean" then return tostring(value) end
     if value_type ~= "table" then return "nil" end
 
     local pad = string.rep(INDENT, depth)
@@ -105,6 +113,7 @@ function Library:load()
     self.data.episode_state = data.episode_state or {}
     self.data.episodes_by_feed = data.episodes_by_feed or {}
     self.data.settings = type(data.settings) == "table" and data.settings or nil
+    self.data.new_episodes = type(data.new_episodes) == "table" and data.new_episodes or nil
     return true
 end
 
@@ -184,6 +193,7 @@ function Library:unsubscribe(url)
     local _, index = self:find(url)
     if not index then return false end
     table.remove(self.data.subscriptions, index)
+    if type(self.data.new_episodes) == "table" then self.data.new_episodes[url] = nil end
     return true
 end
 
@@ -211,6 +221,23 @@ function Library:rename_feed(old_url, new_url)
             if target[guid] == nil then target[guid] = state end
         end
         by_feed[new_url] = target
+    end
+
+    local inbox = self.data.new_episodes
+    if type(inbox) == "table" and inbox[old_url] ~= nil then
+        local moved = {}
+        -- Not ipairs over the pair: the first is often nil.
+        for _, key in ipairs({ new_url, old_url }) do
+            local list = inbox[key]
+            if type(list) == "table" then
+                for _, entry in ipairs(list) do
+                    if type(entry) == "table" then entry.feed_url = new_url end
+                    moved[#moved + 1] = entry
+                end
+            end
+        end
+        inbox[old_url] = nil
+        inbox[new_url] = moved
     end
 
     local existing = self:find(new_url)
@@ -511,6 +538,186 @@ function Library:set_retention(changes)
     if current.played_days == nil then current.played_days = false end
     self.data.settings.retention = current
     return self:retention()
+end
+
+--- A finite number, or nil: the library file is hand-editable, and NaN or inf
+-- must not reach a comparison or the screen.
+local function finite(value)
+    if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+        return nil
+    end
+    return value
+end
+
+Library.finite = finite
+
+local MAX_TITLE_BYTES = 300
+local TRANSCRIPT_KINDS = { srt = true, vtt = true, html = true, json = true, text = true }
+
+--- `text` cut to at most `limit` bytes without splitting a UTF-8 character.
+local function cap_bytes(text, limit)
+    if #text <= limit then return text end
+    local cut = limit
+    while cut > 1 and (text:byte(cut + 1) or 0) >= 0x80 and text:byte(cut + 1) < 0xC0 do
+        cut = cut - 1
+    end
+    return text:sub(1, cut)
+end
+
+local function http_url(value)
+    return type(value) == "string" and #value <= 4096 and value:match("^https?://[^/%s]") ~= nil
+        and not value:find("[%c ]")
+end
+
+local function short_string(value, limit)
+    if type(value) ~= "string" or value == "" or #value > limit then return nil end
+    return value
+end
+
+--- Just enough of an episode to list, play, download or queue it with the feed
+-- out of reach, checked field by field: what this returns is stored in the
+-- library file and read back from it. Show notes are left out on purpose.
+-- Returns nil when there is no usable guid, feed or audio URL.
+function Library.slim_episode(episode, feed_url)
+    if type(episode) ~= "table" then return nil end
+    feed_url = feed_url or episode.feed_url
+    local guid = short_string(episode.guid, 2048)
+    if not guid or not short_string(feed_url, 4096) or not http_url(episode.url) then return nil end
+    local title = type(episode.title) == "string" and episode.title or ""
+    -- Valid UTF-8 without control characters, as the parser's own titles are
+    -- not guaranteed to be.
+    local Xml = require("feed.xml")
+    title = cap_bytes(Xml.valid_utf8(title:sub(1, 4 * MAX_TITLE_BYTES)):gsub("%c", " "), MAX_TITLE_BYTES)
+    if not title:find("%S") then title = "(untitled episode)" end
+    local slim = {
+        guid = guid,
+        feed_url = feed_url,
+        url = episode.url,
+        title = title,
+        published = finite(episode.published),
+        duration = finite(episode.duration),
+        size = finite(episode.size),
+    }
+    if slim.duration and slim.duration < 0 then slim.duration = nil end
+    if slim.size and slim.size < 0 then slim.size = nil end
+    local transcript = episode.transcript
+    if type(transcript) == "table" and http_url(transcript.url)
+        and TRANSCRIPT_KINDS[transcript.kind] then
+        slim.transcript = {
+            url = transcript.url,
+            kind = transcript.kind,
+            type = short_string(transcript.type, 200),
+            language = short_string(transcript.language, 50),
+        }
+    end
+    return slim
+end
+
+--- Auto-refresh defaults: off, and when switched on, at most every six hours,
+-- listing up to three new episodes of each show.
+local AUTO_REFRESH_DEFAULTS = { enabled = false, interval_hours = 6, per_show = 3 }
+
+Library.AUTO_REFRESH_DEFAULTS = AUTO_REFRESH_DEFAULTS
+Library.AUTO_REFRESH_LIMITS = { interval_hours = { 1, 168 }, per_show = { 1, 50 } }
+
+--- The auto-refresh settings, defaults filled in and out-of-range values
+-- replaced: `enabled`, `interval_hours`, `per_show`, and `last_run`, when the
+-- last automatic refresh finished (nil if never).
+function Library:auto_refresh()
+    local stored = type(self.data.settings) == "table"
+        and type(self.data.settings.auto_refresh) == "table"
+        and self.data.settings.auto_refresh or {}
+    local function whole(key)
+        local value = finite(stored[key])
+        local limits = Library.AUTO_REFRESH_LIMITS[key]
+        if not value or value < limits[1] or value > limits[2] then
+            return AUTO_REFRESH_DEFAULTS[key]
+        end
+        return math.floor(value)
+    end
+    return {
+        enabled = stored.enabled == true,
+        interval_hours = whole("interval_hours"),
+        per_show = whole("per_show"),
+        last_run = finite(stored.last_run),
+    }
+end
+
+--- Changes auto-refresh settings: any of enabled, interval_hours, per_show and
+-- last_run.
+function Library:set_auto_refresh(changes)
+    if type(self.data.settings) ~= "table" then self.data.settings = {} end
+    local current = self:auto_refresh()
+    for key, value in pairs(changes) do current[key] = value end
+    self.data.settings.auto_refresh = current
+    return self:auto_refresh()
+end
+
+--- The new episodes auto-refresh found for one show, newest first, each
+-- checked as `Library.slim_episode` checks it, played ones left out. With no
+-- `feed_url`, every subscribed show's, newest first across shows.
+function Library:new_episodes(feed_url)
+    local inbox = self.data.new_episodes
+    if type(inbox) ~= "table" then return {} end
+    local cap = self:auto_refresh().per_show
+    local out = {}
+    local function collect(url)
+        local list = inbox[url]
+        if type(list) ~= "table" then return end
+        local seen, count = {}, 0
+        for _, entry in ipairs(list) do
+            -- The cap applies to what was listed before it was lowered, too.
+            if count >= cap then break end
+            local slim = Library.slim_episode(entry, url)
+            if slim and slim.feed_url == url and not seen[slim.guid] and not self:is_played(slim) then
+                seen[slim.guid] = true
+                count = count + 1
+                out[#out + 1] = slim
+            end
+        end
+    end
+    if feed_url then
+        collect(feed_url)
+        return out
+    end
+    for _, subscription in ipairs(self.data.subscriptions) do collect(subscription.url) end
+    -- Stable: equal dates keep their show's order.
+    for index, entry in ipairs(out) do entry.order = index end
+    table.sort(out, function(a, b)
+        local a_time, b_time = a.published or 0, b.published or 0
+        if a_time ~= b_time then return a_time > b_time end
+        return a.order < b.order
+    end)
+    for _, entry in ipairs(out) do entry.order = nil end
+    return out
+end
+
+--- How many new episodes there are, for one show or for all.
+function Library:new_count(feed_url)
+    return #self:new_episodes(feed_url)
+end
+
+--- Replaces a show's new episodes with `list` (slim episodes).
+function Library:set_new_episodes(feed_url, list)
+    if type(self.data.new_episodes) ~= "table" then self.data.new_episodes = {} end
+    self.data.new_episodes[feed_url] = (list and #list > 0) and list or nil
+end
+
+--- Takes one episode off the new list.
+function Library:dismiss_new(episode)
+    local inbox = self.data.new_episodes
+    local feed_url = episode and episode.feed_url
+    if type(inbox) ~= "table" or type(feed_url) ~= "string" then return end
+    local kept = {}
+    for _, entry in ipairs(self:new_episodes(feed_url)) do
+        if entry.guid ~= episode.guid then kept[#kept + 1] = entry end
+    end
+    self:set_new_episodes(feed_url, kept)
+end
+
+--- Empties the new list, for every show.
+function Library:clear_new()
+    self.data.new_episodes = nil
 end
 
 return Library
