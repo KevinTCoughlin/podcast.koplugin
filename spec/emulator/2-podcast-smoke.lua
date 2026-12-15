@@ -360,12 +360,15 @@ UIManager:scheduleIn(1, function()
             library:episode(smoke).downloaded_at = 1000 + number
             made[number] = { episode = smoke, path = path }
         end
-        -- The oldest is the one playing.
-        plugin.player = player
-        plugin.playing_episode = made[1].episode
+        -- The oldest is the one playing, on the owner every screen shares.
+        local listening = plugin.listening
+        local real_player, real_episode = listening.player, listening.episode
+        listening.player = player
+        listening.episode = made[1].episode
         player.item = { url = made[1].path }
         player.state = "playing"
         local result = plugin:_sweep()
+        listening.player, listening.episode = real_player, real_episode
         assert(#result.deleted == 1, "expected one deletion, got " .. #result.deleted)
         assert(result.deleted[1].guid == "retention-2", "deleted " .. result.deleted[1].guid)
         assert(io.open(made[1].path, "rb"), "the playing episode's file was deleted")

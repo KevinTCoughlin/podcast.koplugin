@@ -3,6 +3,12 @@ podcast.koplugin -- podcasts for KOReader.
 
 Menu wiring only; the work lives in ui/ and in the feed and library modules.
 
+KOReader builds one instance of this plugin for the file manager and another
+for every book it opens, closing the old one as it goes, so nothing that has
+to outlive a screen lives here. Playback belongs to listening.lua, one per
+KOReader process, which every instance shares: the same menu, with the same
+Now playing and Stop, in the file manager and in the reader.
+
 The player is shared with the radio plugin through koaudio, which is vendored
 here from shoutkit.koplugin. Note the submodule requires below: KOReader's
 PluginLoader puts only "<plugin>/?.lua" on package.path and never "?/init.lua"
@@ -19,8 +25,7 @@ local AutoRefresh = require("autorefresh")
 local Detect = require("koaudio.detect")
 local Episodes = require("ui/episodes")
 local Library = require("library")
-local NowPlaying = require("ui/nowplaying")
-local Player = require("koaudio.player")
+local Listening = require("listening")
 local Queue = require("queue")
 local QueueView = require("ui/queue")
 local Retention = require("retention")
@@ -45,18 +50,12 @@ local shared = {}
 function Podcasts:init()
     shared.library = shared.library or Library.new{}
     self.library = shared.library
-    -- Lazily constructed: building a Player probes every backend, and there is
-    -- no reason to do that for a user who never opens the menu.
-    self.player = nil
-    self.playing_episode = nil
+    self.listening = Listening.shared{ library = shared.library }
     self.ui.menu:registerToMainMenu(self)
 end
 
 function Podcasts:_get_player()
-    if not self.player then
-        self.player = Player.new{ volume = 60 }
-    end
-    return self.player
+    return self.listening:get_player()
 end
 
 function Podcasts:_subscriptions()
@@ -64,9 +63,9 @@ function Podcasts:_subscriptions()
         library = self.library,
         user_agent = USER_AGENT,
         get_player = function() return self:_get_player() end,
-        -- Remembered so "Now playing" can reopen the right episode after the
-        -- episode list has been closed.
-        on_play = function(episode) self.playing_episode = episode end,
+        -- The shared owner remembers the episode, so "Now playing" reopens
+        -- it from any screen, and keeps its place in the background.
+        started = function(episode) self.listening:started(episode) end,
         sweep = function() return self:_sweep() end,
         start_queue = function() return self:_start_queue() end,
     }
@@ -77,9 +76,10 @@ end
 -- when anything was deleted, unless `quiet`.
 function Podcasts:_sweep(quiet)
     local playing, playing_path
-    if self.player and self.player.state ~= "stopped" then
-        playing = self.playing_episode
-        playing_path = self.player.item and self.player.item.url
+    local player = self.listening.player
+    if player and player.state ~= "stopped" then
+        playing = self.listening.episode
+        playing_path = player.item and player.item.url
     end
     local result = Retention.sweep(self.library, {
         playing = playing, playing_path = playing_path, protected = Queue.protected(self.library),
@@ -362,7 +362,7 @@ function Podcasts:_show_new_episodes()
         library = library,
         subscription = { title = _("New episodes") },
         get_player = function() return self:_get_player() end,
-        on_play = function(episode) self.playing_episode = episode end,
+        started = function(episode) self.listening:started(episode) end,
         start_queue = function() return self:_start_queue() end,
         user_agent = USER_AGENT,
         inbox = true,
@@ -407,22 +407,8 @@ function Podcasts:_default_speed_dialog(touchmenu)
 end
 
 function Podcasts:_show_now_playing()
-    local player = self:_get_player()
-    if player.state == "stopped" or not player.item then
-        UIManager:show(InfoMessage:new{ text = _("Nothing is playing."), timeout = 3 })
-        return
-    end
-    -- Reconstruct just enough of an episode for the widget: the guid is what
-    -- the position is keyed by, and the player item carries the title.
-    NowPlaying.new{
-        player = player,
-        library = self.library,
-        episode = self.playing_episode or {
-            guid = player.item.url,
-            title = player.item.title or _("Episode"),
-            url = player.item.url,
-        },
-    }:show()
+    self:_get_player()
+    return self.listening:show_now_playing()
 end
 
 function Podcasts:addToMainMenu(menu_items)
@@ -432,9 +418,7 @@ function Podcasts:addToMainMenu(menu_items)
         sub_item_table = {
             {
                 text = _("Now playing"),
-                enabled_func = function()
-                    return self.player ~= nil and self.player.state ~= "stopped"
-                end,
+                enabled_func = function() return self.listening:is_active() end,
                 callback = function() self:_show_now_playing() end,
             },
             {
@@ -499,12 +483,8 @@ function Podcasts:addToMainMenu(menu_items)
             },
             {
                 text = _("Stop playback"),
-                enabled_func = function()
-                    return self.player ~= nil and self.player.state ~= "stopped"
-                end,
-                callback = function()
-                    if self.player then self.player:stop() end
-                end,
+                enabled_func = function() return self.listening:is_active() end,
+                callback = function() self.listening:stop() end,
             },
             {
                 text_func = function()
@@ -526,14 +506,23 @@ function Podcasts:addToMainMenu(menu_items)
     }
 end
 
---- Playback outlives the reader UI, so a closing document must not orphan the
--- backend process.
+--- This screen is closing: drop what this instance scheduled. Playback is
+-- deliberately left alone -- a screen also closes on every switch between
+-- the file manager and a book, and the episode outlives those (see
+-- listening.lua).
 function Podcasts:onCloseWidget()
-    if self.player then self.player:stop() end
     if self._on_connect then
         UIManager:unschedule(self._on_connect)
         self._on_connect = nil
     end
 end
+
+-- KOReader is exiting, restarting, or the device is powering off: keep the
+-- place and stop now. None of these return true: other modules need the
+-- same events.
+function Podcasts:onExit() self.listening:shutdown() end
+Podcasts.onRestart = Podcasts.onExit
+Podcasts.onPowerOff = Podcasts.onExit
+Podcasts.onReboot = Podcasts.onExit
 
 return Podcasts

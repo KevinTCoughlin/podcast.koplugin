@@ -210,7 +210,9 @@ Verified against real feeds, including a **19.3 MB, 2983-episode** one:
 
 ```
 podcast.koplugin/
-  main.lua           menu wiring
+  main.lua           menu wiring, one instance per KOReader screen
+  listening.lua      the one player per process: survives opening a book,
+                     keeps the place in the background, stops on exit
   ui/
     subscriptions.lua  the show list, add-by-URL, refresh-all
     search.lua         search by show name, and subscribe from the results
@@ -276,10 +278,10 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 388 unit tests, dependency-free runner
+just test              # 403 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
-just emulator-smoke    # load into real KOReader, assert 44 widget checks
+just emulator-smoke    # real KOReader: widget checks, then file manager <-> book switches
 just emulator          # launch real KOReader to click around (Tools -> Podcasts)
 just cli list
 just install-kobo      # copy onto a Kobo mounted as USB mass storage
@@ -307,10 +309,19 @@ harness instantiates the real widgets and fails on exactly that. It downloads a
 KOReader release build for you and runs headless via SDL's dummy video driver,
 so it needs no display and works over SSH.
 
+It runs KOReader three times: the widget checks, then two runs that play an
+episode across the file manager, a book, the reader's menu, a second book and
+a suspend, and leave by the Exit event or by closing the file manager. KOReader
+builds a plugin instance per screen and closes the old one on every switch, so
+those runs check the episode survives each one, keeps its place while you
+read, and stops, with its place saved, when KOReader does.
+
 `PODCAST_SMOKE_MPV_URL=http://127.0.0.1:…/episode.mp3` adds four steps that
-play that file through the real mpv backend at 1.5× and 2× (set `MPV_HOME` to
-a directory whose `mpv.conf` says `ao=null` to keep it silent). CI leaves it
-unset. Serve a local file; the smoke test never needs a real feed.
+play that file through the real mpv backend at 1.5× and 2×, and makes the
+switch runs play it through mpv, so a real player process has to survive
+every switch and be gone after exit (set `MPV_HOME` to a directory whose
+`mpv.conf` says `ao=null` to keep it silent). CI leaves it unset. Serve a
+local file; the smoke test never needs a real feed.
 
 ## Installing on a device
 

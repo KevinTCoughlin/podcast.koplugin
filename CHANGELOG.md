@@ -198,6 +198,23 @@
   asks for it. Download file names gain a short per-feed prefix.
 
 ### Fixed
+- Opening a book no longer stops the episode. KOReader builds a plugin
+  instance per screen and closes the old one as it goes; the player belonged
+  to the file manager's instance, which stopped it on `CloseWidget` as the
+  book opened, and the reader's menu showed Now playing greyed out. Confirmed
+  in the emulator with a silenced mpv playing a local MP3: the mpv process
+  was gone the moment the reader came up. The player, the episode playing,
+  now playing and a background tick now belong to `listening.lua`, one per
+  KOReader process and shared by every instance, so both screens have the
+  same menu. Playback stops on Exit, Restart, PowerOff and Reboot, and on any
+  `UIManager:quit()` (wrapped once, since the file manager's own exit sends
+  no event), saving the position first; Stop playback in the menu saves it
+  too. The background tick also keeps the position with now playing closed,
+  by media time played, as now playing does while open.
+  `just emulator-smoke` adds two KOReader runs that play across file manager,
+  book, reader menu, book-to-book and suspend/resume switches, check the
+  place is kept while reading, and check the backend is gone and the place
+  saved after leaving by the Exit event and by closing the file manager.
 - Retention could delete episodes a download-queue run had only just
   brought, before they were played: with more episodes of one show queued
   than "keep the latest N", the sweep at the end of the run deleted the
