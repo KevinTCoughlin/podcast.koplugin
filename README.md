@@ -200,6 +200,53 @@ downloaded: How investing is getting riskier (Two Indicators) (19.8 MB), with tr
 1 downloaded, 0 failed
 ```
 
+**Audiobookshelf** (Tools → Podcasts → Audiobookshelf) is a second source,
+beside your RSS subscriptions: if you run an
+[Audiobookshelf](https://www.audiobookshelf.org/) server, its podcast
+libraries already hold your shows and every episode it has downloaded.
+**Connect to a server** asks for its address and then a username and
+password, and signs in; after that, **Browse** lists the server's podcast
+libraries, their shows and their episodes, in the same episode list as a
+feed. **Play** streams the episode from the server, and **Download** goes
+through the download queue like any other episode, so it can wait for the
+next connection. The two sources stay apart: a server's shows are not
+subscriptions, so Refresh all, auto-refresh and auto-delete leave them
+alone (delete an Audiobookshelf download from its episode list), and
+they play at the default speed rather than one remembered per show.
+**Podcasts only for now**: audiobook libraries on the server are counted
+and skipped, not browsed.
+
+The password is sent once, to sign in, and never kept. What is kept is the
+token the server returns (an access token that lasts an hour, and a refresh
+token that lasts 30 days and is replaced on every refresh), in
+`podcast-abs.lua` beside KOReader's settings, written readable by its owner
+only; **Sign out** deletes it and ends the session on the server. On a Kobo
+that folder is on the FAT partition a computer sees over USB, where file
+modes do not exist, as for KOReader's other saved sign-ins. Use the
+server's **https://** address; plain **http://** is accepted only for an
+address on your own network (a private or tailnet address, or a name such
+as `nas` or `nas.local`), with a warning first, and refused for anything
+else. The token never appears on a command line, in a log or in a status
+file: on device the requests stay in KOReader's process; mpv gets the
+header from a private file it reads at start-up, deleted as soon as it has
+(never `--http-header-fields` on its command line, which `ps` shows anyone);
+the CLI's curl reads its request from a private config file. Streaming
+needs a backend that can send a header (mpv today); elsewhere, download.
+
+```console
+$ bin/kopod abs login http://192.168.1.10:13378 --user kevin
+warning: plain http: the password and token cross the network unencrypted
+password:
+signed in to http://192.168.1.10:13378 as kevin
+$ bin/kopod abs shows
+Podcasts
+  1. Planet Money
+     NPR  ·  712 episodes
+$ bin/kopod abs episodes 1 --limit 1
+$ bin/kopod abs download 1 1
+$ bin/kopod abs play 1 2 --seconds 20
+```
+
 ```console
 $ bin/kopod import overcast.opml
 imported 23, already subscribed 1, skipped 0, duplicates 2
@@ -241,6 +288,12 @@ podcast.koplugin/
     datetime.lua     RFC 822 / RFC 3339 dates, iTunes durations
   net/fetch.lua      feed GET, and resumable episode download
   net/directory.lua  the iTunes Search API: search URL, bounded JSON reading
+  abs/               Audiobookshelf as a second source
+    client.lua       its API: sign-in and refresh, libraries, shows, episodes
+    account.lua      server address, tokens (never the password), 0600 file
+    http.lua         JSON requests that keep the token off command lines
+    source.lua       the sign-in for streams and queued downloads
+  ui/abs.lua         connect, sign in, browse libraries and shows
   library.lua        subscriptions + per-episode state, as a Lua literal
   retention.lua      auto-delete: keep the latest N, delete played after D days
   autorefresh.lua    refresh on NetworkConnected; what is new since last time
@@ -289,7 +342,7 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 428 unit tests, dependency-free runner
+just test              # 467 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
 just emulator-smoke    # real KOReader: widget checks, then file manager <-> book switches
@@ -313,6 +366,8 @@ built with, a typed or saved playback speed is always a 0.05 step between
 never saves a junk position or falls more than 15 s of the episode behind,
 a sleep timer counts only time played and fires exactly when it runs out or
 at a chapter start or the episode's end, and its fade never goes above where it began,
+Audiobookshelf replies give only plain ids, clean titles and episode URLs on the
+server's API, and a server address is http only on the local network,
 no case slower than half a second). Every case
 replays from its seed, and a short slice of it runs in `just test`.
 
@@ -335,6 +390,25 @@ switch runs play it through mpv, so a real player process has to survive
 every switch and be gone after exit (set `MPV_HOME` to a directory whose
 `mpv.conf` says `ao=null` to keep it silent). CI leaves it unset. Serve a
 local file; the smoke test never needs a real feed.
+
+`PODCAST_SMOKE_ABS_URL=http://127.0.0.1:…` (with `PODCAST_SMOKE_ABS_USER` and
+`PODCAST_SMOKE_ABS_PASSWORD_FILE`, a file holding the password) adds steps
+against a real Audiobookshelf whose podcast library holds a show of at least
+two episodes: the connect dialogs (public http refused, local http warned
+about, the password field masked), browsing, a download through the queue
+and, with mpv, a stream whose token is checked to be off mpv's command line,
+out of its log and out of `ps`. After that run the harness greps the data
+directory, KOReader's log and its crash log: the tokens must be in
+`podcast-abs.lua` and nowhere else, and the password nowhere at all. A
+throwaway server is one container:
+
+```sh
+podman run -d --name abs-test --memory 1g -p 127.0.0.1:13378:80 \
+    ghcr.io/advplyr/audiobookshelf:2.39.0
+```
+
+then create the root user and a podcast library in its web UI (or with
+`POST /init`, `/api/libraries` and `/api/podcasts`). CI leaves it unset.
 
 ## Installing on a device
 

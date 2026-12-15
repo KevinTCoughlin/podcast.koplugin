@@ -104,6 +104,7 @@ local STUBS = {
     ["ui/subscriptions"] = {},
     ["ui/queue"] = {},
     ["ui/search"] = {},
+    ["ui/abs"] = {},
     ["device"] = { screen = { scaleBySize = function(_, n) return n end, getWidth = function() return 600 end } },
     ["logger"] = { dbg = function() end, warn = function() end, info = function() end },
     ["gettext"] = function(text) return text end,

@@ -21,6 +21,8 @@ local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local _ = require("gettext")
 
+local AbsSource = require("abs.source")
+local AbsView = require("ui/abs")
 local AutoRefresh = require("autorefresh")
 local Detect = require("koaudio.detect")
 local Episodes = require("ui/episodes")
@@ -51,7 +53,21 @@ function Podcasts:init()
     shared.library = shared.library or Library.new{}
     self.library = shared.library
     self.listening = Listening.shared{ library = shared.library }
+    -- Audiobookshelf's sign-in: one owner per process, like the player.
+    self.abs = AbsSource.shared{ user_agent = USER_AGENT }
     self.ui.menu:registerToMainMenu(self)
+end
+
+--- The Audiobookshelf menus (ui/abs.lua).
+function Podcasts:_abs_view()
+    return AbsView.new{
+        library = self.library,
+        source = self.abs,
+        user_agent = USER_AGENT,
+        get_player = function() return self:_get_player() end,
+        started = function(episode) self.listening:started(episode) end,
+        start_queue = function() return self:_start_queue() end,
+    }
 end
 
 function Podcasts:_get_player()
@@ -242,6 +258,8 @@ end
 function Podcasts:_start_queue()
     return Queue.start(self.library, {
         user_agent = USER_AGENT,
+        -- An Audiobookshelf episode's sign-in, fetched fresh for each download.
+        headers_for = function(entry) return self.abs:headers_for(entry) end,
         sweep = function() self:_sweep() end,
         -- Progress repaints on the queue list's own, slower timer.
         on_item = function()
@@ -465,6 +483,12 @@ function Podcasts:addToMainMenu(menu_items)
                 text = _("Export OPML"),
                 separator = true,
                 callback = function() self:_subscriptions():export_opml() end,
+            },
+            {
+                -- A separate source: its shows are not subscriptions.
+                text = _("Audiobookshelf"),
+                separator = true,
+                sub_item_table_func = function() return self:_abs_view():menu_items() end,
             },
             {
                 text = _("Auto-refresh on connect"),

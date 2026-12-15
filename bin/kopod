@@ -27,6 +27,9 @@ and debugged on a desktop.
     bin/kopod new
     bin/kopod queue [add 1 2 | remove N | move N M | retry N | run]
     bin/kopod chapters 1 2 [--at 754]
+    bin/kopod abs login https://abs.example.com --user me   (password on stdin)
+    bin/kopod abs [status | libraries | shows [LIB] | episodes SHOW | logout]
+    bin/kopod abs play SHOW EP [--seconds N] [--from T] | abs download SHOW EP
 
 State lives in $KOPOD_HOME (default ~/.kopod), not in KOReader's settings.
 Not shipped to devices.
@@ -39,6 +42,9 @@ package.path = table.concat({
     package.path,
 }, ";")
 
+local AbsAccount = require("abs.account")
+local AbsClient = require("abs.client")
+local AbsSource = require("abs.source")
 local AutoRefresh = require("autorefresh")
 local Background = require("background")
 local Chapters = require("feed.chapters")
@@ -647,6 +653,151 @@ elseif command == "chapters" then
         end
     end
 
+elseif command == "abs" then
+    -- Audiobookshelf: a server's podcast libraries, beside the RSS
+    -- subscriptions. The password is read from stdin (not echoed on a
+    -- terminal) and never kept; the token is, in $KOPOD_HOME/abs.lua (0600).
+    local source = AbsSource.new{ http = flags.transport, user_agent = "podcast.koplugin-dev/0.1.0" }
+    local client = source:client()
+    local action = positional[2] or "status"
+    local function check(value, err)
+        source:keep(client)
+        if value == nil then die("audiobookshelf: " .. tostring(err)) end
+        return value
+    end
+    local function library_id()
+        local libraries = check(client:libraries())
+        local wanted = tonumber(flags.library) or 1
+        local library = libraries.podcasts[wanted]
+        if not library then
+            die(#libraries.podcasts == 0 and "no podcast libraries on this server" or ("no library " .. wanted))
+        end
+        return library
+    end
+    local function show_at(index)
+        local shows = check(client:shows(library_id().id))
+        local show = shows[tonumber(index) or 0] or die("no show " .. tostring(index))
+        return check(client:show(show.id))
+    end
+    local function episode_at(show, index)
+        return show.episodes[tonumber(index) or 0] or die("no episode " .. tostring(index))
+    end
+
+    if action == "login" then
+        local url, why, insecure = AbsAccount.normalize_server(positional[3] or source.account:server())
+        if not url then
+            die(why == "insecure" and "plain http:// is only allowed for a server on the local network; use https://"
+                or "usage: kopod abs login <server> --user NAME (password on stdin)")
+        end
+        if insecure then
+            io.stderr:write("warning: plain http: the password and token cross the network unencrypted\n")
+        end
+        local username = type(flags.user) == "string" and flags.user or die("--user NAME")
+        local tty = os.execute("[ -t 0 ]")
+        tty = tty == true or tty == 0
+        if tty then
+            io.stderr:write("password: ")
+            os.execute("stty -echo 2>/dev/null")
+        end
+        local password = io.read("*l") or ""
+        if tty then
+            os.execute("stty echo 2>/dev/null")
+            io.stderr:write("\n")
+        end
+        source.account:set_server(url, insecure)
+        local tokens, err = client:login(username, password)
+        password = nil
+        if not tokens then die("audiobookshelf: " .. tostring(err)) end
+        source.account:save()
+        print(string.format("signed in to %s as %s%s", url, tokens.username or username,
+            tokens.legacy and " (a server before 2.26: one token, no refresh)" or ""))
+    elseif action == "logout" then
+        client:logout()
+        source.account:save()
+        print("signed out")
+    elseif action == "status" then
+        local data = source.account.data
+        if not data.server then
+            print("not connected: kopod abs login <server> --user NAME")
+        else
+            print("server: " .. data.server .. (data.insecure and " (plain http, local network)" or ""))
+            if source:signed_in() then
+                local expiry = AbsAccount.token_expiry(data.access_token)
+                print(string.format("signed in as %s%s", data.username or "?",
+                    data.server_version and (" on Audiobookshelf " .. data.server_version) or ""))
+                print(data.legacy and "token: legacy (no expiry)"
+                    or expiry and string.format("access token: %s for %d more minutes; refresh token: %s",
+                        expiry > os.time() and "valid" or "expired", math.max(0, math.floor((expiry - os.time()) / 60)),
+                        data.refresh_token and "kept" or "none")
+                    or "token: kept")
+            else
+                print("not signed in")
+            end
+        end
+    elseif action == "libraries" then
+        local libraries = check(client:libraries())
+        for index, library in ipairs(libraries.podcasts) do
+            print(string.format("%3d. %s", index, library.name))
+        end
+        if libraries.other > 0 then
+            print(string.format("(%d audiobook libraries not shown: podcasts only)", libraries.other))
+        end
+    elseif action == "shows" then
+        if positional[3] then flags.library = positional[3] end
+        local library = library_id()
+        local shows = check(client:shows(library.id))
+        print(library.name)
+        for index, show in ipairs(shows) do
+            print(string.format("%3d. %s\n     %s", index, show.title, table.concat({
+                show.author or "", show.episodes and (show.episodes .. " episodes") or "" }, "  ·  ")))
+        end
+    elseif action == "episodes" then
+        local show = show_at(positional[3])
+        print(show.title)
+        print()
+        for index, episode in ipairs(show.episodes) do
+            if flags.limit and index > tonumber(flags.limit) then break end
+            print(episode_label(episode, index, library:is_downloaded(episode), library:position(episode)))
+        end
+    elseif action == "play" or action == "resume" then
+        local show = show_at(positional[3])
+        local episode = episode_at(show, positional[4])
+        local path = library:download_path(episode)
+        local item = { url = path or episode.url, title = episode.title, kind = "file" }
+        print(path and "playing local file" or "streaming from Audiobookshelf")
+        if not path then check(source:stream_item(episode, item)) end
+        local start_at = (action == "resume") and library:position(episode) or nil
+        if flags.from then
+            local seconds, err = Scrub.parse_time(tostring(flags.from), episode.duration)
+            start_at = seconds or die("--from: " .. tostring(err))
+        end
+        play_item(item, episode, start_at, library:default_speed())
+    elseif action == "download" then
+        local show = show_at(positional[3])
+        local episode = episode_at(show, positional[4])
+        local queued = AbsSource.queue_episode(episode)
+        local ok, why = Queue.download_now(library, queued)
+        if not ok then die("not downloaded: " .. tostring(why)) end
+        library:save()
+        Queue.start(library, {
+            run = Background.run_inline,
+            fetch = fetch,
+            headers_for = function(entry) return source:headers_for(entry) end,
+            on_item = function(entry, result)
+                if entry.guid ~= episode.guid then return end
+                if result.error then
+                    print(string.format("failed: %s: %s", entry.title, result.error))
+                else
+                    print(string.format("downloaded: %s (%.1f MB) to %s", entry.title,
+                        (tonumber(result.size) or 0) / 1048576, library:download_path(entry) or "?"))
+                end
+            end,
+        })
+        if not library:is_downloaded(episode) then os.exit(1) end
+    else
+        die("usage: kopod abs <login|status|libraries|shows|episodes|play|resume|download|logout>")
+    end
+
 elseif command == "parse" then
     -- Offline: parse a file that is already on disk. Useful for a feed that
     -- misbehaves, without re-fetching it every time.
@@ -663,12 +814,13 @@ elseif command == "parse" then
 
 else
     print("usage: kopod <add|search|remove|list|refresh|episodes|download|play|resume|import|export|"
-        .. "retention|clean|transcript|autorefresh|new|queue|chapters|speed|parse> [args]")
+        .. "retention|clean|transcript|autorefresh|new|queue|chapters|speed|abs|parse> [args]")
     print("flags: --limit N --seconds N --volume 0-100 --transport curl|koreader")
     print("       retention: --on --off --keep N --played-days N|never; clean: --dry-run;")
     print("       transcript, chapters: --at SECONDS; play, resume: --from 1:02:03|45|50% --speed 1.5")
     print("       speed: [N [RATE|default]] --default RATE")
     print("       search: --limit N --subscribe N")
     print("       autorefresh: --on --off --every HOURS --per-show N; autorefresh run [--force]")
+    print("       abs: login SERVER --user NAME (password on stdin); shows, episodes, play: --library N")
     os.exit(command and 1 or 0)
 end

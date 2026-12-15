@@ -32,6 +32,12 @@ development and CI, luasocket for on-device. Tests inject a fake.
 The full return is `body, err, code, info`, with `info` holding `url` (where the
 body actually came from), `moved_to`, `etag`, `last_modified`, `max_age` and
 `no_store`.
+
+`download` takes `opts.headers` for a server that wants a sign-in (an
+Audiobookshelf token). Those headers are never put on a command line, and a
+download that carries them does not follow redirects, so they are only ever
+sent to the URL they were given for: luasocket gets them in memory, and curl
+reads them from a file made mode 0600 and deleted when it exits.
 ]]
 
 local Url = require("feed.url")
@@ -232,17 +238,36 @@ function CurlFetch:get(url, opts)
     }, last.headers))
 end
 
+--- The extra headers a download sends, checked: names of letters, digits
+-- and dashes, values without control characters. nil when there are none;
+-- false when one is unsafe.
+local function extra_headers(headers)
+    if type(headers) ~= "table" or next(headers) == nil then return nil end
+    local out = {}
+    for name, value in pairs(headers) do
+        if type(name) ~= "string" or not name:match("^[%w%-]+$") or type(value) ~= "string"
+            or value:find("%c") then
+            return false
+        end
+        out[name] = value
+    end
+    return out
+end
+
 --- Streams `url` into `path`, continuing a partial file if one is there.
 -- Returns bytes_now_on_disk, err. With `opts.max_bytes`, a file that grows
--- past it is deleted and the error is "file too large".
+-- past it is deleted and the error is "file too large". `opts.headers` are
+-- sent with the request (see the top of this file).
 function CurlFetch:download(url, path, opts)
     opts = opts or {}
+    local headers = extra_headers(opts.headers)
+    if headers == false then return file_size(path), "unsafe request header" end
     local already = file_size(path)
 
     local parts = {
         -- --fail: without it an error page (a 404, say) is saved as the
         -- episode and reported as a successful download.
-        "curl", "-sS", "-L", "--fail",
+        "curl", "-sS", "--fail",
         "--max-time", tostring(opts.timeout or 0),   -- 0 = no overall limit
         "--connect-timeout", "20",
         -- Give up on a connection that has stalled below 1 KiB/s for 30 s
@@ -261,9 +286,28 @@ function CurlFetch:download(url, path, opts)
         parts[#parts + 1] = "--max-filesize"
         parts[#parts + 1] = tostring(math.floor(opts.max_bytes))
     end
+    local header_path
+    if headers then
+        -- `-H @file`: the values stay off the command line, in a file only
+        -- this user can read, gone when curl is.
+        local Http = require("abs.http")
+        header_path = Http.private_dir() .. "/kopod-headers-" .. tostring(math.random(1e9))
+        local lines = {}
+        for name, value in pairs(headers) do lines[#lines + 1] = name .. ": " .. value end
+        if not Http.write_private(header_path, table.concat(lines, "\n") .. "\n") then
+            return already, "cannot write a private file"
+        end
+        parts[#parts + 1] = "-H"
+        parts[#parts + 1] = shell_escape("@" .. header_path)
+    else
+        -- Redirects only without headers: a signed-in download must not
+        -- carry its token to wherever a redirect points.
+        parts[#parts + 1] = "-L"
+    end
     parts[#parts + 1] = shell_escape(url)
 
     local ok = os.execute(table.concat(parts, " ") .. " >/dev/null 2>&1")
+    if header_path then os.remove(header_path) end
     local size = file_size(path)
     -- Older curl only enforces --max-filesize against a Content-Length.
     if opts.max_bytes and size > opts.max_bytes then
@@ -339,12 +383,15 @@ end
 
 function KoreaderFetch:download(url, path, opts)
     opts = opts or {}
+    local extra = extra_headers(opts.headers)
+    if extra == false then return file_size(path), "unsafe request header" end
     local ltn12 = require("ltn12")
     local socketutil = require("socketutil")
     local client = url:match("^https:") and require("ssl.https") or require("socket.http")
 
     local already = file_size(path)
     local headers = { ["User-Agent"] = self.user_agent }
+    for name, value in pairs(extra or {}) do headers[name] = value end
     if already > 0 then
         headers["Range"] = string.format("bytes=%d-", already)
     end
@@ -374,12 +421,17 @@ function KoreaderFetch:download(url, path, opts)
         end
     end
 
+    local redirect
+    if extra then redirect = false end
     socketutil:set_timeout(opts.timeout or DEFAULT_TIMEOUT, opts.timeout or DEFAULT_TIMEOUT)
     local ok, code = client.request{
         url = url,
         method = "GET",
         headers = headers,
         sink = sink,
+        -- luasocket resends every header to a redirect's target, a sign-in
+        -- included; with one, a redirect is an error instead.
+        redirect = redirect,
     }
     socketutil:reset_timeout()
 

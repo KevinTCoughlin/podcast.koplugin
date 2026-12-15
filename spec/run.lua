@@ -37,6 +37,7 @@ local specs = {
     "fetch_spec",
     "feedcache_spec",
     "directory_spec",
+    "abs_spec",
     "mpv_control_spec",
     "fuzz_spec",
 }

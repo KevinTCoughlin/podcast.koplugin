@@ -79,6 +79,7 @@ run_smoke() {
         timeout 120 env SDL_VIDEODRIVER=dummy KO_HOME="$KO_DATA" \
             PODCAST_SMOKE_OFFLINE="${PODCAST_SMOKE_OFFLINE:-0}" \
             PODCAST_SMOKE_MPV_URL="${PODCAST_SMOKE_MPV_URL:-}" \
+            PODCAST_SMOKE_ABS_URL="${PODCAST_SMOKE_ABS_URL:-}" \
             PODCAST_SWITCH_BOOKS="$WORK_DIR/books" \
             ${vars[@]+"${vars[@]}"} \
             ./reader.lua -d "$WORK_DIR/books" > "$log" 2>&1
@@ -105,6 +106,41 @@ run_smoke() {
     echo
 }
 
+# With PODCAST_SMOKE_ABS_URL: after the widget run, the Audiobookshelf tokens
+# must be in the account file and nowhere else -- not in the library, the
+# player's files, KOReader's log or the crash log -- and the password in no
+# file at all. Run before the next run wipes the data directory.
+abs_secrets_check() {
+    local account="$KO_DATA/settings/podcast-abs.lua" status=0 secret password
+    local places=("$KO_DATA" "$WORK_DIR/smoke.log")
+    [ -f "$KO_ROOT/crash.log" ] && places+=("$KO_ROOT/crash.log")
+    if [ ! -f "$account" ]; then
+        echo "FAILED: no Audiobookshelf account file"
+        return 1
+    fi
+    local secrets
+    secrets="$(sed -n 's/.*\["\(access\|refresh\)_token"\] = "\([^"]*\)".*/\2/p' "$account")"
+    if [ -z "$secrets" ]; then
+        echo "FAILED: no token in the Audiobookshelf account file"
+        return 1
+    fi
+    for secret in $secrets; do
+        if grep -rlaF -- "$secret" "${places[@]}" | grep -vxF "$account"; then
+            echo "FAILED: an Audiobookshelf token is in the files above"
+            status=1
+        fi
+    done
+    if [ -n "${PODCAST_SMOKE_ABS_PASSWORD_FILE:-}" ]; then
+        password="$(head -n 1 "$PODCAST_SMOKE_ABS_PASSWORD_FILE")"
+        if [ -n "$password" ] && grep -rlaF -- "$password" "${places[@]}"; then
+            echo "FAILED: the Audiobookshelf password is in the files above"
+            status=1
+        fi
+    fi
+    [ "$status" -eq 0 ] && echo "OK: the token is only in podcast-abs.lua; the password is in no file or log"
+    return "$status"
+}
+
 case "$MODE" in
 smoke)
     if [ "${PODCAST_SMOKE_OFFLINE:-0}" = "1" ]; then
@@ -114,6 +150,9 @@ smoke)
     fi
     status=0
     run_smoke "widget smoke test$offline" "$WORK_DIR/smoke.log" 2-podcast-smoke.lua || status=1
+    if [ -n "${PODCAST_SMOKE_ABS_URL:-}" ]; then
+        abs_secrets_check || status=1
+    fi
     # With PODCAST_SMOKE_MPV_URL set, the switch runs play it through mpv, so
     # a real player process has to survive every switch.
     run_smoke "file manager <-> reader switch, leaving by the Exit event" \
