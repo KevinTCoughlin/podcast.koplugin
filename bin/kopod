@@ -45,6 +45,8 @@ package.path = table.concat({
 local AbsAccount = require("abs.account")
 local AbsClient = require("abs.client")
 local AbsSource = require("abs.source")
+local AbsProgress = require("abs.progress")
+local AbsSync = require("abs.sync")
 local AutoRefresh = require("autorefresh")
 local Background = require("background")
 local Chapters = require("feed.chapters")
@@ -682,6 +684,24 @@ elseif command == "abs" then
     local function episode_at(show, index)
         return show.episodes[tonumber(index) or 0] or die("no episode " .. tostring(index))
     end
+    -- Listening progress: queued as the library saves places, sent inline.
+    local sync = AbsSync.new{ library = library, source = source, run = Background.run_inline,
+        is_online = function() return true end }
+    sync:attach()
+    local function place_text(position, finished)
+        if finished then return "finished" end
+        return DateTime.format_duration(position or 0) or "0:00"
+    end
+    local function report(summary)
+        if not summary then
+            print(string.format("progress: nothing sent (%d waiting)", sync:pending_count()))
+        elseif summary.error then
+            print("progress: " .. summary.error)
+        else
+            print(string.format("progress: %d sent, %d newer on the server taken, %d dropped, %d still waiting",
+                summary.sent, summary.adopted, summary.dropped, sync:pending_count()))
+        end
+    end
 
     if action == "login" then
         local url, why, insecure = AbsAccount.normalize_server(positional[3] or source.account:server())
@@ -766,12 +786,19 @@ elseif command == "abs" then
         local item = { url = path or episode.url, title = episode.title, kind = "file" }
         print(path and "playing local file" or "streaming from Audiobookshelf")
         if not path then check(source:stream_item(episode, item)) end
+        -- The server's place first, if it is newer than the one here.
+        local server = AbsProgress.fetch(client, show.id, episode.guid)
+        source:keep(client)
+        if server and sync:apply_pulled({ episode }, { [episode.guid] = server }) > 0 then
+            print("took the newer place from the server: " .. place_text(server.position, server.finished))
+        end
         local start_at = (action == "resume") and library:position(episode) or nil
         if flags.from then
             local seconds, err = Scrub.parse_time(tostring(flags.from), episode.duration)
             start_at = seconds or die("--from: " .. tostring(err))
         end
         play_item(item, episode, start_at, library:default_speed())
+        sync:flush("stop", report)
     elseif action == "download" then
         local show = show_at(positional[3])
         local episode = episode_at(show, positional[4])
@@ -794,8 +821,39 @@ elseif command == "abs" then
             end,
         })
         if not library:is_downloaded(episode) then os.exit(1) end
+    elseif action == "progress" then
+        -- A show's places, here and on the server, after the newer-wins pull.
+        local show = show_at(positional[3])
+        local by_episode = check(AbsProgress.fetch_show(client, show.id))
+        local changed = sync:apply_pulled(show.episodes, by_episode)
+        print(show.title .. (changed > 0 and string.format("  (%d places taken from the server)", changed) or ""))
+        print()
+        local pending = AbsProgress.pending(library)
+        for index, episode in ipairs(show.episodes) do
+            if flags.limit and index > tonumber(flags.limit) then break end
+            local server = by_episode[episode.guid]
+            local queued = pending[AbsProgress.key(show.id, episode.guid)]
+            print(string.format("%3d. %s\n     here: %s   server: %s%s", index, episode.title,
+                place_text(library:position(episode), library:is_played(episode)),
+                server and place_text(server.position, server.finished) or "-",
+                queued and "   (waiting to send)" or ""))
+        end
+    elseif action == "played" or action == "unplayed" then
+        local show = show_at(positional[3])
+        local episode = episode_at(show, positional[4])
+        library:set_played(episode, action == "played")
+        library:save()
+        print(string.format("marked %s: %s", action, episode.title))
+        sync:flush("manual", report)
+    elseif action == "sync" then
+        if not flags.offline then
+            sync:flush("manual", report)
+        else
+            print(string.format("progress: %d waiting", sync:pending_count()))
+        end
     else
-        die("usage: kopod abs <login|status|libraries|shows|episodes|play|resume|download|logout>")
+        die("usage: kopod abs <login|status|libraries|shows|episodes|play|resume|download|progress|"
+            .. "played|unplayed|sync|logout>")
     end
 
 elseif command == "parse" then
@@ -822,5 +880,6 @@ else
     print("       search: --limit N --subscribe N")
     print("       autorefresh: --on --off --every HOURS --per-show N; autorefresh run [--force]")
     print("       abs: login SERVER --user NAME (password on stdin); shows, episodes, play: --library N")
+    print("       abs: progress SHOW; played|unplayed SHOW EP; sync [--offline: only count]")
     os.exit(command and 1 or 0)
 end

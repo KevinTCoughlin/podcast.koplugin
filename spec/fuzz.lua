@@ -63,6 +63,11 @@ app or a hand-edited file wrote.
              are newest first and listed once, tokens are well formed or
              absent, an address normalizes to itself and is http only on
              the local network
+  abs_progress Audiobookshelf progress lists, and a corrupt saved queue of
+             places to send, put through notes, pulls and flush results in
+             any order: places are well formed and this show's, never past
+             the end, the queue is within its cap, oldest first, one entry
+             per episode, and the same after a save and reload
   autorefresh mutated feeds and corrupt saved state (seen markers, new-episode
              lists) through a refresh: lists stay within the per-show cap,
              hold only well-formed episodes of subscribed shows, never repeat
@@ -84,6 +89,7 @@ exact command that replays it. A short fixed slice runs in `just test`
 local AbsAccount = require("abs.account")
 local AbsClient = require("abs.client")
 local AbsJson = require("abs.json")
+local AbsProgress = require("abs.progress")
 local AutoRefresh = require("autorefresh")
 local Builder = require("id3_builder")
 local Chapters = require("feed.chapters")
@@ -1603,6 +1609,136 @@ function targets.abs(r)
     end
 end
 
+local ABS_PROGRESS_SEED = [==[{"mediaProgress":[{"id":"mp-1","userId":"u1","libraryItemId":"li-1",
+"episodeId":"ep-1","mediaItemId":"ep-1","mediaItemType":"podcastEpisode","duration":3600.5,"progress":0.25,
+"currentTime":900.25,"isFinished":false,"hideFromContinueListening":false,"ebookLocation":null,
+"lastUpdate":1797321970236,"startedAt":1797321900000,"finishedAt":null},
+{"id":"mp-2","libraryItemId":"li-1","episodeId":"ep-2","duration":60,"progress":1,"currentTime":0,
+"isFinished":true,"lastUpdate":1797321989265,"finishedAt":1797321989265},
+{"id":"mp-3","libraryItemId":"li-9","episodeId":null,"duration":0,"currentTime":12,"lastUpdate":5}]}]==]
+
+local ABS_QUEUE_SEED = [==[{ ["li-1/ep-1"] = { item = "li-1", episode = "ep-1", position = 900, duration = 3600,
+at = 1797321970 }, ["li-1/ep-2"] = { item = "li-1", episode = "ep-2", position = 0, duration = 60, finished = true,
+at = 1797321989 }, ["li-2/ep-9"] = { item = "li-2", episode = "ep-9", position = 5, at = 17 } }]==]
+
+local function abs_progress_reply(r)
+    if r.chance(0.5) then return mutate(r, ABS_PROGRESS_SEED, true) end
+    local list = {}
+    for index = 1, r.int(0, 20) do
+        list[index] = abs_object(r, { "libraryItemId", "episodeId", "currentTime", "duration", "isFinished",
+            "lastUpdate", "progress" }, function(name)
+            if name == "libraryItemId" then return r.pick({ '"li-1"', '"li-1"', '"li-2"' }) end
+            if name == "episodeId" then return '"ep-' .. r.int(1, 6) .. '"' end
+            if name == "currentTime" or name == "duration" then
+                return r.pick({ tostring(r.int(0, 9000)), tostring(r.next() * 9000), "1e400", "-3" })
+            end
+            if name == "isFinished" then return r.pick({ "true", "false", "1", '"yes"' }) end
+            if name == "lastUpdate" then return tostring(r.int(0, 2000000000) * 1000 + r.int(0, 999)) end
+        end)
+    end
+    return '{"mediaProgress":[' .. table.concat(list, ",") .. "]}"
+end
+
+local function check_progress(value, what)
+    check(type(value) == "table", what .. " not a table")
+    check(AbsClient.valid_id(value.item) and AbsClient.valid_id(value.episode), what .. ": a bad id")
+    check(finite(value.position) and value.position >= 0 and value.position % 1 == 0,
+        what .. ": position " .. tostring(value.position))
+    check(value.duration == nil or (finite(value.duration) and value.duration >= 0),
+        what .. ": duration " .. tostring(value.duration))
+    check(finite(value.at) and value.at >= 0, what .. ": at " .. tostring(value.at))
+    check(value.finished == nil or value.finished == true, what .. ": finished " .. tostring(value.finished))
+end
+
+local function check_progress_queue(library)
+    local entries = AbsProgress.entries(library)
+    check(#entries <= AbsProgress.MAX_PENDING, "the queue is over its cap")
+    local keys, previous = {}, -math.huge
+    for _, entry in ipairs(entries) do
+        check_progress(entry, "queued")
+        local key = AbsProgress.key(entry.item, entry.episode)
+        check(not keys[key], "queued twice: " .. key)
+        keys[key] = true
+        check(entry.at >= previous, "not oldest first")
+        previous = entry.at
+    end
+    return entries
+end
+
+function targets.abs_progress(r)
+    -- The server's progress list: every place it gives is well formed and
+    -- this show's.
+    local data = AbsJson.decode(abs_progress_reply(r))
+    local by_episode = AbsProgress.parse_list(data, "li-1")
+    for episode_id, value in pairs(by_episode) do
+        check_progress(value, "pulled")
+        check(value.item == "li-1" and value.episode == episode_id, "another show's place")
+        check(value.duration == nil or value.duration == 0 or value.position <= value.duration, "past the end")
+    end
+
+    -- A corrupt saved queue reads as a well-formed one, and survives a save.
+    local dir = (os.getenv("TMPDIR") or "/tmp")
+    local path = dir .. "/kopod-abs-progress-fuzz-" .. tostring(os.time()) .. ".lua"
+    local handle = io.open(path, "wb")
+    if not handle then return end
+    handle:write("return { abs_progress = " .. mutate(r, ABS_QUEUE_SEED, true) .. " }")
+    handle:close()
+    local library = Library.new{ path = path, download_dir = dir }
+    local before = check_progress_queue(library)
+
+    -- Then a run of notes, pulls and flush results in any order.
+    local episodes = {}
+    for index = 1, 6 do
+        episodes[index] = { feed_url = "abs:li-1", guid = "ep-" .. index, duration = r.pick({ 3600, 60, nil, 0 }) }
+    end
+    local now = r.int(0, 2e9)
+    for _ = 1, r.int(1, 12) do
+        local action = r.int(1, 4)
+        local episode = r.pick(episodes)
+        now = now + r.int(-100, 1000)
+        if action == 1 then
+            library:episode(episode).position = r.pick({ r.int(0, 4000), 0 / 0, -5, "x" })
+            AbsProgress.note(library, episode, now)
+        elseif action == 2 then
+            AbsProgress.apply_pulled(library, episodes, by_episode, function() return r.chance(0.2) end)
+        elseif action == 3 then
+            local results = {}
+            for index, entry in ipairs(AbsProgress.entries(library)) do
+                results[index] = { key = r.chance(0.9) and AbsProgress.key(entry.item, entry.episode) or "junk",
+                    at = r.chance(0.8) and entry.at or entry.at + 1,
+                    action = r.pick({ "sent", "server", "drop", "keep", "odd" }),
+                    seen = r.pick({ now, 0 / 0, nil }),
+                    server = r.chance(0.5) and { item = entry.item, episode = entry.episode, position = r.int(0, 99),
+                        at = now } or r.pick({ "x", { item = "../x" } }) }
+            end
+            local summary = AbsProgress.apply_results(library, results)
+            check(summary.sent + summary.dropped + summary.kept + summary.adopted <= #results, "a result counted twice")
+        else
+            local verdict = AbsProgress.resolve({ at = r.pick({ now, nil, "x" }), pending = r.chance(0.5) },
+                r.pick({ nil, now, now - 5 }), r.chance(0.7) and { at = now + r.int(-5, 5) } or nil)
+            check(verdict == "server" or verdict == "local" or verdict == "same", "verdict " .. tostring(verdict))
+        end
+        check_progress_queue(library)
+        for _, ep in ipairs(episodes) do
+            local state = library.data.episodes_by_feed["abs:li-1"] and library.data.episodes_by_feed["abs:li-1"][ep.guid]
+            if state then
+                check(state.abs_seen == nil or finite(state.abs_seen), "abs_seen " .. tostring(state.abs_seen))
+            end
+        end
+    end
+    library:save()
+    local reloaded = Library.new{ path = path, download_dir = dir }
+    os.remove(path)
+    local after = check_progress_queue(library)
+    local again = check_progress_queue(reloaded)
+    check(#after == #again, "the queue changed on a save and reload")
+    for index, entry in ipairs(after) do
+        check(AbsProgress.key(entry.item, entry.episode) == AbsProgress.key(again[index].item, again[index].episode)
+            and entry.position == again[index].position and entry.at == again[index].at, "a queued place changed")
+    end
+    check(#before <= AbsProgress.MAX_PENDING, "the cap")
+end
+
 local SLEEP_DURATIONS = { 0, -1, 0 / 0, math.huge, "30", {}, true, 1e9, 0.01, 1 }
 local SLEEP_POSITIONS = { "x", "", "nan", "-5", "inf", "1e400", false }
 
@@ -1751,7 +1887,7 @@ end
 Fuzz.targets = targets
 
 local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
-    "scrub", "speed", "sleep", "search", "abs" }
+    "scrub", "speed", "sleep", "search", "abs", "abs_progress" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

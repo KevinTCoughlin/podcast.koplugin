@@ -29,6 +29,11 @@ or end of the episode cancels it; starting another episode keeps a timer of
 N minutes but drops an end-of-chapter or end-of-episode one, which was about
 the episode before.
 
+Audiobookshelf hears about the place (abs/sync.lua) at the moments it matters:
+`on_sync(reason)` is called on a pause, a stop (of any kind, the end of the
+episode included) and when the sleep timer stops playback, after the place
+is saved. The saves in between queue it to go out at most once a minute.
+
 Playback never stops because a screen closed, since an instance cannot tell a
 screen being replaced from the last one going. It stops when KOReader does:
 
@@ -73,6 +78,8 @@ function Listening.new(opts)
         -- Media seconds at the last background save (see Speed.save_due).
         saved_elapsed = 0,
         sleep = SleepTimer.new{ clock = opts.clock },
+        -- function(reason): send the place to Audiobookshelf now (main.lua).
+        on_sync = opts.on_sync,
         _background = nil,
     }, Listening)
 end
@@ -111,12 +118,33 @@ function Listening:get_player()
 end
 
 function Listening:_on_state(state)
+    -- The player reports at every tick; a sync is for a change of state.
+    local changed = state ~= self._last_state
+    self._last_state = state
+    if not changed then
+        -- Nothing new for the sync.
+    elseif state == "paused" then
+        -- The place where it paused, sent now: the next thing may be picking
+        -- up on another device.
+        self:save_position()
+        self:_sync("pause")
+    elseif state == "stopped" or state == "error" then
+        self:_sync("stop")
+    end
     if not self.sleep:is_active() then return end
     if state == "stopped" or state == "error" then
         self.sleep:cancel(self.player)
     else
         self.sleep:observe(state)
     end
+end
+
+--- Asks for the place to go to Audiobookshelf now. Never lets a failure
+-- there get in the way of playback.
+function Listening:_sync(reason)
+    if not self.on_sync then return end
+    local ok, err = pcall(self.on_sync, reason)
+    if not ok then logger.warn("Podcasts: progress sync:", err) end
 end
 
 --- Whether an episode is open in the player: playing, paused or loading.
@@ -214,6 +242,7 @@ function Listening:_slept()
     end
     player:stop()
     self.sleep:cancel(player)
+    self:_sync("sleep")
     UIManager:show(InfoMessage:new{
         text = _("Sleep timer: stopped. Your place is saved."),
         timeout = 5,

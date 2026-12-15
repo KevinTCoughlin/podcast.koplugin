@@ -118,6 +118,8 @@ function Library:load()
     self.data.new_episodes = type(data.new_episodes) == "table" and data.new_episodes or nil
     -- Checked entry by entry when it is read (queue.lua).
     self.data.queue = type(data.queue) == "table" and data.queue or nil
+    -- Audiobookshelf places still to send; checked when read (abs/progress.lua).
+    self.data.abs_progress = type(data.abs_progress) == "table" and data.abs_progress or nil
     return true
 end
 
@@ -498,6 +500,8 @@ end
 
 --- Playback position, in whole seconds. This is the field that makes a podcast
 -- app usable, and the reason episode state is not thrown away on refresh.
+-- This and `set_played` call `self.on_progress(episode)` when it is set: the
+-- hook that queues the place for Audiobookshelf (abs/sync.lua).
 function Library:set_position(episode, seconds)
     local state = self:episode(episode)
     state.position = math.max(0, math.floor(tonumber(seconds) or 0))
@@ -508,6 +512,7 @@ function Library:set_position(episode, seconds)
         if not state.played then state.played_at = os.time() end
         state.played = true
     end
+    if self.on_progress then self.on_progress(episode) end
 end
 
 function Library:position(episode)
@@ -531,6 +536,7 @@ function Library:set_played(episode, played)
     else
         state.played_at = nil
     end
+    if self.on_progress then self.on_progress(episode) end
 end
 
 --- Retention defaults: off, and when switched on, keep the latest five

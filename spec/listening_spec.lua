@@ -538,3 +538,73 @@ Listening._reset_shared()
 for name in pairs(STUBS) do package.loaded[name] = nil end
 for _, name in ipairs(UNDER_TEST) do package.loaded[name] = nil end
 os.execute("rm -rf '" .. TEMP_ROOT .. "'")
+
+describe("Telling Audiobookshelf where playback stopped", function()
+    --- Records every call to listening.on_sync, with the place saved by then.
+    local function recorder(listening, library)
+        local calls = {}
+        listening.on_sync = function(reason)
+            calls[#calls + 1] = { reason = reason, saved = saved(library) }
+        end
+        return calls
+    end
+
+    it("sends on a pause, after saving the place, and once per pause", function()
+        local listening, library = fresh_process()
+        local calls = recorder(listening, library)
+        local fm = instance("filemanager")
+        local player = play(fm)
+        listening.now_playing:close()
+        UI.advance(20)
+        player:pause()
+        UI.advance(30)
+        assert_.len(1, calls, "calls: " .. #calls)
+        assert_.equal("pause", calls[1].reason)
+        assert_.truthy(calls[1].saved >= 18, "the place was not saved before the send: " .. calls[1].saved)
+        player:resume()
+        UI.advance(10)
+        player:pause()
+        UI.advance(10)
+        assert_.len(2, calls)
+        listening:stop()
+    end)
+
+    it("sends on a stop, after saving the place", function()
+        local listening, library = fresh_process()
+        local calls = recorder(listening, library)
+        local fm = instance("filemanager")
+        play(fm)
+        UI.advance(40)
+        listening:stop()
+        assert_.equal("stop", calls[#calls].reason)
+        assert_.truthy(calls[#calls].saved >= 38, "saved " .. calls[#calls].saved)
+    end)
+
+    it("sends when the sleep timer stops playback", function()
+        local listening, library = fresh_process()
+        local calls = recorder(listening, library)
+        local fm = instance("filemanager")
+        play(fm)
+        listening.now_playing:close()
+        listening:set_sleep(15)
+        UI.advance(901)
+        assert_.falsy(listening:is_active())
+        local reasons = {}
+        for _, call in ipairs(calls) do reasons[call.reason] = call.saved end
+        assert_.truthy(reasons.sleep, "no send when the timer fired")
+        assert_.truthy(math.abs(reasons.sleep - 900) <= 1, "saved " .. tostring(reasons.sleep))
+    end)
+
+    it("keeps playing when the send fails", function()
+        local listening = fresh_process()
+        listening.on_sync = function() error("boom") end
+        local fm = instance("filemanager")
+        local player = play(fm)
+        player:pause()
+        UI.advance(5)
+        player:resume()
+        UI.advance(5)
+        assert_.truthy(listening:is_active())
+        listening:stop()
+    end)
+end)

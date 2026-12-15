@@ -22,6 +22,7 @@ local UIManager = require("ui/uimanager")
 local _ = require("gettext")
 
 local AbsSource = require("abs.source")
+local AbsSync = require("abs.sync")
 local AbsView = require("ui/abs")
 local AutoRefresh = require("autorefresh")
 local Detect = require("koaudio.detect")
@@ -55,6 +56,29 @@ function Podcasts:init()
     self.listening = Listening.shared{ library = shared.library }
     -- Audiobookshelf's sign-in: one owner per process, like the player.
     self.abs = AbsSource.shared{ user_agent = USER_AGENT }
+    -- Its listening progress, queued and sent from here (abs/sync.lua).
+    local listening = self.listening
+    self.abs_sync = AbsSync.shared{
+        library = shared.library,
+        source = self.abs,
+        -- The place in the episode playing is this device's while it plays.
+        skip = function(episode)
+            local playing = listening.episode
+            return listening:is_active() and playing ~= nil
+                and playing.feed_url == episode.feed_url and playing.guid == episode.guid
+        end,
+    }
+    if not listening.on_sync then
+        local sync = self.abs_sync
+        listening.on_sync = function(reason) sync:flush(reason) end
+    end
+    -- Anything left from last time goes once KOReader has settled, if
+    -- online; otherwise at the next connection.
+    if not shared.abs_flush_scheduled then
+        shared.abs_flush_scheduled = true
+        local sync = self.abs_sync
+        UIManager:scheduleIn(AutoRefresh.CONNECT_DELAY, function() sync:flush("start") end)
+    end
     self.ui.menu:registerToMainMenu(self)
 end
 
@@ -63,6 +87,7 @@ function Podcasts:_abs_view()
     return AbsView.new{
         library = self.library,
         source = self.abs,
+        sync = self.abs_sync,
         user_agent = USER_AGENT,
         get_player = function() return self:_get_player() end,
         started = function(episode) self.listening:started(episode) end,
@@ -207,6 +232,7 @@ function Podcasts:onNetworkConnected()
         self._on_connect = nil
         self:_start_queue()
         self:_auto_refresh()
+        self.abs_sync:flush("connect")
     end
     UIManager:scheduleIn(AutoRefresh.CONNECT_DELAY, self._on_connect)
 end

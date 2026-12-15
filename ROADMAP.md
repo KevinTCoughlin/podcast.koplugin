@@ -83,7 +83,7 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
       is genuinely *better* at than a phone. SRT/VTT, then HTML, then JSON;
       kept beside the episode, followed line by line on now playing, and
       readable whole in KOReader's text viewer
-- [ ] Audiobookshelf as an alternative source; it already manages podcast
+- [x] Audiobookshelf as an alternative source, for podcasts; it already manages podcast
       libraries server-side, and `absclient.lua` in audiobook.koplugin is prior art
   - [x] Connect: server address, then username and password for a token
         (access and refresh tokens, never the password, 0600 file); https,
@@ -91,8 +91,10 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
   - [x] Browse the server's podcast libraries, shows and episodes, apart
         from the RSS subscriptions; play by streaming with the token as a
         header (off mpv's command line), or download through the queue
-  - [ ] Sync listening progress both ways (`/api/me/progress`)
-  - Podcasts only: audiobook libraries are not browsed
+  - [x] Sync listening progress both ways (`/api/me/progress`): pulled on
+        opening a show and on Play, sent on pause, stop, sleep and about once
+        a minute, queued offline; the newer `lastUpdate` wins
+  - [ ] Audiobook libraries (podcasts only so far)
 - [ ] Publish to the `koreader-plugin` topic once a device backend works
 
 ## Explicitly not planned

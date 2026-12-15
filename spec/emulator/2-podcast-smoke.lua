@@ -1428,10 +1428,14 @@ UIManager:scheduleIn(1, function()
             plugin.library = abs.library
             abs.source = AbsSource.shared()
             assert(plugin.abs == abs.source, "the plugin has a sign-in of its own")
+            -- The progress queue on this step's library, sent through real
+            -- background subprocesses.
+            abs.sync = require("abs.sync").new{ library = abs.library, source = abs.source }
+            abs.sync:attach()
             assert(abs.source.account.path == DataStorage:getSettingsDir() .. "/podcast-abs.lua",
                 "the account file is at " .. tostring(abs.source.account.path))
             abs.view = AbsView.new{
-                library = abs.library, source = abs.source, user_agent = "podcast.koplugin-smoke/0.1",
+                library = abs.library, source = abs.source, sync = abs.sync, user_agent = "podcast.koplugin-smoke/0.1",
                 get_player = function() return abs.player end,
                 started = function(episode) abs.started = episode end,
                 start_queue = function() return plugin:_start_queue() end,
@@ -1517,6 +1521,72 @@ UIManager:scheduleIn(1, function()
             assert(not read_file(abs.library.path):find(abs.source.account.data.access_token, 1, true),
                 "a token in the library file")
             logger.warn("SMOKE abs downloaded " .. size .. " bytes")
+            abs.downloaded = true
+        end, 60)
+
+        -- The server's place for an episode, read directly.
+        local function server_place(episode)
+            local client = abs.source:client()
+            local data = client:request("GET", "/api/me/progress/" .. abs.show.id .. "/" .. episode.guid)
+            abs.source:keep(client)
+            return data
+        end
+        -- Another device moves the place on the server.
+        local function elsewhere(episode, seconds)
+            local client = abs.source:client()
+            local ok, err = client:request("PATCH", "/api/me/progress/" .. abs.show.id .. "/" .. episode.guid,
+                { json = { currentTime = seconds, duration = episode.duration, isFinished = false }, raw = true })
+            abs.source:keep(client)
+            assert(ok, "could not move the place on the server: " .. tostring(err))
+        end
+
+        step_when("Audiobookshelf: a place saved offline waits, and is sent in the background on connecting",
+            function() return abs.downloaded end, function()
+            local NetworkMgr = require("ui/network/manager")
+            local Progress = require("abs.progress")
+            -- The newest episode is the longest (70 s): 5 s in is not played.
+            abs.sync_episode = abs.episodes[1]
+            NetworkMgr.isConnected = function() return false end
+            abs.library:set_position(abs.sync_episode, 5)
+            abs.library:save()
+            assert(abs.sync:pending_count() == 1, "not queued: " .. abs.sync:pending_count())
+            assert(abs.sync:flush("pause") == false, "a flush ran offline")
+            local item = abs.view:menu_items()[2]
+            assert(item.text_func():find("1 waiting", 1, true), item.text_func())
+            -- The queue is in the library file, for after a restart.
+            local reloaded = Library.new{ path = abs.library.path }
+            assert(Progress.count(reloaded) == 1, "the queue was not saved")
+            NetworkMgr.isConnected = function() return true end
+            assert(abs.sync:flush("connect"), "no flush on connecting")
+            assert(abs.sync.running, "the flush is not running in the background")
+            abs.flushing = true
+        end, 30)
+
+        step_when("Audiobookshelf: the server has the place, and the queue is empty", function()
+            return abs.flushing and not abs.sync.running
+        end, function()
+            assert(abs.sync:pending_count() == 0, "still waiting: " .. abs.sync:pending_count()
+                .. " " .. tostring(abs.sync.last and (abs.sync.last.error or abs.sync.last.kept)))
+            local place = assert(server_place(abs.sync_episode), "the server has no place")
+            assert(place.currentTime == 5 and place.isFinished == false,
+                "the server has " .. tostring(place.currentTime))
+            logger.warn("SMOKE abs progress sent: server at " .. tostring(place.currentTime) .. " s")
+            -- Now another device moves it on, and the show is opened again.
+            elsewhere(abs.sync_episode, 8)
+            abs.old_episodes = abs.view.episodes
+            abs.old_episodes:_close_menu()
+            abs.view:open_show(abs.show)
+        end, 60)
+
+        step_when("Audiobookshelf: opening the show takes the newer place from the server", function()
+            return abs.old_episodes ~= nil and abs.view.episodes ~= abs.old_episodes
+                and abs.view.episodes.menu ~= nil
+        end, function()
+            assert(abs.library:position(abs.sync_episode) == 8,
+                "the place here is " .. abs.library:position(abs.sync_episode))
+            assert(abs.sync:pending_count() == 0, "taking the server's place queued it to send back")
+            local row = abs.view.episodes.menu.item_table[1].help_text or ""
+            logger.warn("SMOKE abs pulled 0:08 from the server: " .. row)
 
             local Util = require("koaudio.util")
             if not Util.has_command("mpv") then
@@ -1528,9 +1598,20 @@ UIManager:scheduleIn(1, function()
             local run_dir = DataStorage:getDataDir() .. "/abs-smoke-run"
             os.execute("mkdir -p '" .. run_dir .. "'")
             abs.player = Player.new{ backend = "mpv", runtime_dir = run_dir }
+            -- Moved on again elsewhere just before Play: Play reads it first.
+            elsewhere(abs.sync_episode, 9)
+            abs.started = nil
             -- Not downloaded, so it streams.
-            abs.view.episodes:_play(abs.episodes[1], false)
+            abs.view.episodes:_play(abs.episodes[1], true)
+            abs.playing = true
+        end, 60)
+
+        step_when("Audiobookshelf: Play reads the server's place first and resumes there", function()
+            return abs.playing and abs.started ~= nil
+        end, function()
             assert(abs.started == abs.episodes[1], "the stream did not start")
+            assert(abs.library:position(abs.sync_episode) == 9,
+                "Play did not take the server's place: " .. abs.library:position(abs.sync_episode))
             abs.pid = abs.player.backend.pid
             logger.warn("SMOKE abs mpv pid: " .. tostring(abs.pid))
             local handle = assert(io.open("/proc/" .. tostring(abs.pid) .. "/cmdline", "rb"))

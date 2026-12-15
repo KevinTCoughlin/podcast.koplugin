@@ -15,6 +15,12 @@ it is.
 
 Every request runs in a dismissable subprocess, as a feed does, and hands
 back the account if a token was refreshed on the way.
+
+Listening progress (abs/sync.lua, abs/progress.lua): opening a show reads the
+server's places for its episodes along with the episodes, and Play checks the
+one episode again first, so a place left on another device is picked up;
+the newer place wins. The submenu sends what is waiting by hand, and says
+how much is.
 ]]
 
 local ConfirmBox = require("ui/widget/confirmbox")
@@ -30,6 +36,7 @@ local _ = require("gettext")
 
 local Account = require("abs.account")
 local Client = require("abs.client")
+local Progress = require("abs.progress")
 local Episodes = require("ui/episodes")
 
 local AbsView = {}
@@ -42,6 +49,8 @@ function AbsView.new(opts)
     return setmetatable({
         library = opts.library,
         source = opts.source,
+        -- abs/sync.lua: the progress queue. Optional (specs).
+        sync = opts.sync,
         get_player = opts.get_player,
         started = opts.started,
         start_queue = opts.start_queue,
@@ -314,12 +323,17 @@ end
 function AbsView:open_show(show)
     local limit = AbsView.EPISODE_LIMIT
     self:_call(_("Loading episodes…\n\nTap to cancel."), function(client)
+        local ChildProgress = require("abs.progress")
         local full, err, kind = client:show(show.id)
         if not full then return nil, err, kind end
         -- Only what crosses back to the parent: a long back catalogue is cut.
         while #full.episodes > limit do full.episodes[#full.episodes] = nil end
+        -- The places on the server; the list opens without them if they
+        -- cannot be read.
+        full.progress = ChildProgress.fetch_show(client, full.id)
         return full
     end, function(full)
+        if self.sync and full.progress then self.sync:apply_pulled(full.episodes, full.progress) end
         self:show_episodes(full)
     end)
 end
@@ -338,6 +352,7 @@ function AbsView:show_episodes(show)
         start_queue = self.start_queue,
         user_agent = self.user_agent,
         source = self.source,
+        before_play = self.sync and function(episode, go) self:check_place(episode, go) end,
     }
     self.feed = { channel = { title = title }, episodes = show.episodes }
     episodes:_show_list(self.feed)
@@ -345,10 +360,73 @@ function AbsView:show_episodes(show)
     return episodes
 end
 
+--- Before Play: the server's place for `episode`, taken if newer, then
+-- `go()`. Offline, signed out, cancelled or failed, it goes straight on with
+-- the place here.
+function AbsView:check_place(episode, go)
+    local item_id, episode_id = Progress.ids(episode)
+    if not item_id or not self.source:signed_in() or not NetworkMgr:isConnected() then return go() end
+    local source, sync = self.source, self.sync
+    local http_kind, user_agent = source.http, self.user_agent
+    local function work()
+        local ChildClient = require("abs.client")
+        local ChildProgress = require("abs.progress")
+        local client = ChildClient.new{ account = source.account:copy(), http = http_kind, user_agent = user_agent }
+        local server = ChildProgress.fetch(client, item_id, episode_id)
+        return { server = server or nil, account = client.changed and client.account.data or nil }
+    end
+    local function finish(result)
+        if type(result) == "table" then
+            if type(result.account) == "table" then source:adopt(result.account) end
+            if result.server then sync:apply_pulled({ episode }, { [episode_id] = result.server }) end
+        end
+        go()
+    end
+    if self.run then return finish(self.run(work)) end
+    Trapper:wrap(function()
+        local completed, result = Trapper:dismissableRunInSubprocess(work,
+            _("Checking your place on Audiobookshelf…\n\nTap to skip."))
+        finish(completed and result or nil)
+    end)
+end
+
+--- "Send listening progress now", with how many places wait.
+function AbsView:_sync_item()
+    local sync = self.sync
+    return {
+        text_func = function()
+            local count = sync:pending_count()
+            if count == 0 then return _("Listening progress: up to date") end
+            return string.format(_("Send listening progress now (%d waiting)"), count)
+        end,
+        enabled_func = function() return self.source:signed_in() and sync:pending_count() > 0 end,
+        keep_menu_open = true,
+        callback = function(touchmenu)
+            NetworkMgr:runWhenOnline(function()
+                sync:flush("manual", function(summary)
+                    local text
+                    if not summary then
+                        text = _("Nothing was sent: offline or signed out.")
+                    elseif summary.error then
+                        text = _("Audiobookshelf: ") .. summary.error
+                    elseif summary.kept > 0 then
+                        text = string.format(_("Sent %d; %d still waiting for the server."),
+                            summary.sent + summary.adopted, summary.kept)
+                    else
+                        text = _("Listening progress is up to date on the server.")
+                    end
+                    UIManager:show(InfoMessage:new{ text = text, timeout = 4 })
+                    if touchmenu and touchmenu.updateItems then touchmenu:updateItems() end
+                end)
+            end)
+        end,
+    }
+end
+
 --- The Audiobookshelf submenu of Tools → Podcasts.
 function AbsView:menu_items()
     local source = self.source
-    return {
+    local items = {
         {
             text_func = function()
                 if source:signed_in() then
@@ -387,6 +465,8 @@ function AbsView:menu_items()
             end,
         },
     }
+    if self.sync then table.insert(items, 2, self:_sync_item()) end
+    return items
 end
 
 return AbsView
