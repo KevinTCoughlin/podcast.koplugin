@@ -24,6 +24,7 @@ local specs = {
     "parser_spec",
     "opml_spec",
     "transcript_spec",
+    "chapters_spec",
     "library_spec",
     "retention_spec",
     "autorefresh_spec",

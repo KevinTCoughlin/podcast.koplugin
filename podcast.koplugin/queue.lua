@@ -234,10 +234,11 @@ function Queue.progress()
     }
 end
 
---- Downloads one entry: the audio, then its transcript. Runs in the
--- subprocess (or inline). `request` is plain data: url, path, download_dir,
--- transcript, transcript_stem, fetch_kind, user_agent. Returns { size,
--- transcript_path } or { size, error }.
+--- Downloads one entry: the audio, then its transcript and chapters. Runs in
+-- the subprocess (or inline). `request` is plain data: url, path,
+-- download_dir, transcript, chapters, transcript_stem, fetch_kind,
+-- user_agent. Returns { size, transcript_path, chapters_path } or
+-- { size, error }.
 function Queue.download(request, fetch)
     local ok, lfs = pcall(require, "libs/libkoreader-lfs")
     if ok and lfs then
@@ -252,7 +253,9 @@ function Queue.download(request, fetch)
     if request.transcript then
         transcript_path = require("feed.transcript").fetch(fetch, request.transcript, request.transcript_stem)
     end
-    return { size = size, transcript_path = transcript_path }
+    local chapters_path = require("feed.chapters").for_download(fetch, request.chapters, request.path,
+        request.transcript_stem)
+    return { size = size, transcript_path = transcript_path, chapters_path = chapters_path }
 end
 
 --- Starts downloading the queue, if it is not already. Returns true, or false
@@ -304,6 +307,7 @@ function Queue.start(library, opts)
             path = path,
             download_dir = library.download_dir,
             transcript = entry.transcript,
+            chapters = entry.chapters,
             transcript_stem = path:gsub("%.[%w]+$", ""),
             fetch_kind = opts.fetch_kind,
             user_agent = opts.user_agent,
@@ -326,6 +330,9 @@ function Queue.start(library, opts)
                 library:mark_downloaded(entry, path, tonumber(result.size) or Fetch.file_size(path))
                 if type(result.transcript_path) == "string" then
                     library:mark_transcript(entry, result.transcript_path)
+                end
+                if type(result.chapters_path) == "string" then
+                    library:mark_chapters(entry, result.chapters_path)
                 end
                 Queue.remove_episode(library, entry)
                 this.downloaded[key] = true

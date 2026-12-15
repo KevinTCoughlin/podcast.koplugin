@@ -434,11 +434,16 @@ function Library:forget_download(episode)
     if state.path and not shared_download(self, state.path, state) then
         os.remove(state.path)
     end
-    -- Only ever a file this plugin wrote beside the audio (Transcript.fetch).
+    -- Only ever files this plugin wrote beside the audio (Transcript.fetch,
+    -- Chapters.keep).
     if state.transcript and self:in_download_dir(state.transcript) then
         os.remove(state.transcript)
     end
+    if state.chapters and self:in_download_dir(state.chapters) then
+        os.remove(state.chapters)
+    end
     state.path, state.size, state.downloaded_at, state.transcript = nil, nil, nil, nil
+    state.chapters = nil
 end
 
 --- Where an episode's transcript is kept, without an extension: beside its
@@ -457,6 +462,31 @@ end
 function Library:transcript_path(episode)
     local state = lookup(self, episode)
     local path = state and state.transcript
+    if type(path) ~= "string" then return nil end
+    local handle = io.open(path, "rb")
+    if not handle then return nil end
+    handle:close()
+    return path
+end
+
+--- The episode's downloaded audio file, or nil when it is not on disk.
+function Library:download_path(episode)
+    local state = lookup(self, episode)
+    if not state or type(state.path) ~= "string" then return nil end
+    local handle = io.open(state.path, "rb")
+    if not handle then return nil end
+    handle:close()
+    return state.path
+end
+
+function Library:mark_chapters(episode, path)
+    self:episode(episode).chapters = path
+end
+
+--- The episode's kept chapters file, or nil when there is none on disk.
+function Library:chapters_path(episode)
+    local state = lookup(self, episode)
+    local path = state and state.chapters
     if type(path) ~= "string" then return nil end
     local handle = io.open(path, "rb")
     if not handle then return nil end
@@ -602,6 +632,10 @@ function Library.slim_episode(episode, feed_url)
     }
     if slim.duration and slim.duration < 0 then slim.duration = nil end
     if slim.size and slim.size < 0 then slim.size = nil end
+    local chapters = episode.chapters
+    if type(chapters) == "table" and http_url(chapters.url) then
+        slim.chapters = { url = chapters.url, type = short_string(chapters.type, 200) }
+    end
     local transcript = episode.transcript
     if type(transcript) == "table" and http_url(transcript.url)
         and TRANSCRIPT_KINDS[transcript.kind] then

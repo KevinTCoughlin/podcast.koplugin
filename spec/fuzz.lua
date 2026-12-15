@@ -10,6 +10,11 @@ app or a hand-edited file wrote.
   transcript SRT, WebVTT, HTML, JSON and text transcripts, declared as the
              right kind or the wrong one: cues are sorted, timed sanely,
              bounded and clean, and survive the WebVTT this plugin keeps
+  chapters   the JSON chapters format, and ID3v2 CHAP/CTOC tags built at
+             random (v2.3 and v2.4, every text encoding, unsynchronisation,
+             extended headers, big frames to skip) then mutated as bytes:
+             chapters are sorted, unique, bounded and clean, survive the JSON
+             this plugin keeps, and an ID3 read stays within its byte budget
   retention  random libraries (corrupt values, paths outside the download
              folder, shared files, a playing episode) through a sweep: nothing
              outside the folder is removed, the playing episode survives, a
@@ -39,6 +44,9 @@ exact command that replays it. A short fixed slice runs in `just test`
 ]]
 
 local AutoRefresh = require("autorefresh")
+local Builder = require("id3_builder")
+local Chapters = require("feed.chapters")
+local Id3 = require("feed.id3")
 local Library = require("library")
 local Queue = require("queue")
 local Opml = require("feed.opml")
@@ -147,7 +155,8 @@ local FEED_SEEDS = {
 <pubDate>Tue, 15 Jan 2026 04:47:54 +0000</pubDate>
 <itunes:duration>1:02:03</itunes:duration><itunes:episode>7</itunes:episode>
 <description>Notes &mdash; <a href="x">link</a><br>more</description>
-<enclosure url="ep1.mp3" type="audio/mpeg" length="29360128"/></item>
+<enclosure url="ep1.mp3" type="audio/mpeg" length="29360128"/>
+<podcast:chapters url="ch/1.json" type="application/json+chapters"/></item>
 <item><title>Two</title><guid>g-2</guid><media:content url="http://x.example/2.m4a" fileSize="9"/>
 <content:encoded><![CDATA[<p>Rich</p>]]></content:encoded></item>
 </channel></rss>]==],
@@ -228,6 +237,11 @@ function targets.feed(r)
             check(finite(episode[field]), field .. " is not finite: " .. tostring(episode[field]))
         end
         check(not episode.published or episode.published <= 1800000000, "a future date survived")
+        if episode.chapters then
+            check(episode.chapters.url:match("^https?://[^/%s]"), "chapters at " .. episode.chapters.url)
+            local slim = Library.slim_episode(episode, "https://x.example/feed.xml")
+            check(not slim or slim.chapters, "slimming lost chapters")
+        end
     end
 end
 
@@ -339,6 +353,137 @@ function targets.transcript(r)
     check(Xml.valid_utf8(display) == display, "invalid UTF-8 in display text")
 end
 
+local CHAPTER_SEEDS = {
+    [=[{"version":"1.2.0","chapters":[{"startTime":0,"title":"Intro"},
+{"startTime":62.5,"title":"The \"news\" \u00e9\ud83d\ude00","img":"https://x.example/1.jpg"},
+{"startTime":30,"title":"Hidden","toc":false},{"startTime":600,"title":"Interview\nwith Ada","endTime":900},
+{"startTime":1200,"location":{"name":"x","geo":"geo:0,0"}}]}]=],
+    [=[{"chapters":[{"startTime":"10","title":"B"},{"startTime":10,"title":"dup"},{"startTime":-1},
+{"startTime":1e400},{"title":null},[]],"waypoints":true}]=],
+}
+
+--- Checks a chapter list against what now playing relies on.
+local function check_chapters(list)
+    if not list then return end
+    check(#list > 0 and #list <= Chapters.MAX_CHAPTERS, "chapter count out of bounds: " .. #list)
+    local previous = -1
+    for _, chapter in ipairs(list) do
+        check(finite(chapter.start) and chapter.start >= 0 and chapter.start < 360000,
+            "bad start " .. tostring(chapter.start))
+        check(math.floor(chapter.start * 1000 + 0.5) > math.floor(previous * 1000 + 0.5),
+            "chapters out of order or repeated")
+        previous = chapter.start
+        if chapter.title ~= nil then
+            check(type(chapter.title) == "string" and chapter.title ~= "", "empty title")
+            check(#chapter.title <= Chapters.MAX_TITLE_BYTES, "title over its cap")
+            check(not chapter.title:find("%c"), "control character in a title")
+            check(Xml.valid_utf8(chapter.title) == chapter.title, "invalid UTF-8 in a title")
+        end
+    end
+    -- What is kept on the device reads back the same.
+    local again = Chapters.parse_json(Chapters.serialize(list))
+    check(again and #again == #list, "kept chapters lost some")
+    for index, chapter in ipairs(again) do
+        check(chapter.title == list[index].title, "kept chapters changed a title")
+        check(math.abs(chapter.start - list[index].start) < 0.002, "kept chapters moved one")
+    end
+    local probe = previous / 2
+    local index = Chapters.at(list, probe)
+    check(index == nil or list[index].start <= probe, "at() went past the position")
+    local following = Chapters.next_start(list, probe)
+    check(following == nil or following > probe, "next chapter is not ahead")
+    local before = Chapters.previous_start(list, probe)
+    check(before == nil or before <= probe, "previous chapter is ahead")
+end
+
+function targets.chapters(r)
+    if r.chance(0.4) then
+        local document = mutate(r, r.pick(CHAPTER_SEEDS))
+        check_chapters((Chapters.parse_json(document)))
+        return
+    end
+    -- An ID3 tag built at random, then damaged.
+    local version = r.pick({ 3, 4 })
+    local list, ids = {}, {}
+    for index = 1, r.int(0, 12) do
+        local id = r.chance(0.9) and ("c" .. index) or r.pick({ "", ("x"):rep(300), "c1" })
+        ids[#ids + 1] = id
+        list[index] = {
+            id = id,
+            start = r.chance(0.9) and r.int(0, 7200000) or r.pick({ 0, 4294967295, 360000000 }),
+            title = r.chance(0.9) and r.pick({ "Intro", "Caf\233", ("long "):rep(80), "a\0b", "" }) or nil,
+            encoding = r.int(0, 3),
+            picture = r.chance(0.1) and ("\255\0"):rep(r.int(1, 2000)) or nil,
+        }
+        if list[index].encoding ~= 0 and list[index].title then
+            list[index].title = list[index].title:gsub("[\128-\255]", "e")
+        end
+    end
+    local toc
+    if r.chance(0.3) then
+        toc = {}
+        for _, id in ipairs(ids) do if r.chance(0.6) then toc[#toc + 1] = id end end
+    elseif r.chance(0.3) then
+        toc = true
+    end
+    local tag = Builder.tag{
+        version = version, chapters = list, toc = toc,
+        unsync = r.chance(0.2), extended = r.chance(0.2),
+        picture = r.chance(0.2) and ("\255"):rep(r.int(1, 300000)) or nil,
+        padding = r.chance(0.3) and r.int(0, 2000) or 0,
+    }
+    local damaged = r.chance(0.6)
+    if damaged then
+        -- Byte-level damage: overwrite, cut, or splice.
+        for _ = 1, r.int(1, 4) do
+            local at = r.int(1, math.max(1, #tag))
+            local choice = r.int(1, 4)
+            if choice == 1 then
+                tag = tag:sub(1, at - 1) .. string.char(r.int(0, 255)) .. tag:sub(at + 1)
+            elseif choice == 2 then
+                tag = tag:sub(1, at)
+            elseif choice == 3 then
+                tag = tag:sub(1, at - 1) .. r.pick({ "\255\255\255\255", "\0\0\0\0", "CHAP", "\127\127\127\127",
+                    "CTOC\0\0\0\20\0\0", "TIT2" }) .. tag:sub(at + 4)
+            else
+                tag = tag:sub(1, at - 1) .. tag:sub(at + r.int(1, 64))
+            end
+        end
+    end
+    local read = 0
+    local result = Id3.chapters(function(offset, length)
+        check(offset >= 0 and length >= 0, "read at a negative offset or length")
+        read = read + length
+        return tag:sub(offset + 1, offset + length)
+    end)
+    check(read <= Id3.MAX_TOTAL_READ + 64 * 1024, "read " .. read .. " bytes of the tag")
+    check_chapters(result)
+    if damaged then return end
+    -- Undamaged, the tag gives exactly the chapters it was built from: those
+    -- with a usable element ID that the CTOC (if any) lists.
+    local listed
+    if type(toc) == "table" then
+        listed = {}
+        for _, id in ipairs(toc) do listed[id] = true end
+    end
+    local raw = {}
+    for _, chapter in ipairs(list) do
+        if #chapter.id >= 1 and #chapter.id <= 255 and (not listed or listed[chapter.id]) then
+            local title = chapter.title and chapter.title:match("^[^%z]*")
+            if title and chapter.encoding == 0 then title = title:gsub("\233", "\195\169") end
+            raw[#raw + 1] = { start = chapter.start / 1000, title = title }
+        end
+    end
+    local expected = Chapters.normalize(raw)
+    check((expected == nil) == (result == nil), "an intact tag gave " .. (result and #result or "no")
+        .. " chapters, not " .. (expected and #expected or "none"))
+    for index, chapter in ipairs(expected or {}) do
+        check(result[index].start == chapter.start, "an intact tag moved a chapter")
+        check(result[index].title == chapter.title, "an intact tag changed a title: "
+            .. tostring(result[index].title) .. " vs " .. tostring(chapter.title))
+    end
+end
+
 local DOWNLOADS = "/fuzz/podcasts"
 local NASTY_PATHS = {
     "/fuzz/podcasts/../library.lua", "/fuzz/podcasts", "/fuzz/podcasts/", "/fuzz/podcastsX/a.mp3",
@@ -388,6 +533,10 @@ function targets.retention(r)
             if r.chance(0.3) then
                 state.transcript = r.chance(0.3) and r.pick(NASTY_PATHS)
                     or (DOWNLOADS .. "/" .. feed_index .. "-" .. episode_index .. ".vtt")
+            end
+            if r.chance(0.3) then
+                state.chapters = r.chance(0.3) and r.pick(NASTY_PATHS)
+                    or (DOWNLOADS .. "/" .. feed_index .. "-" .. episode_index .. ".chapters.json")
             end
             states[guid] = state
             if path and not playing and r.chance(0.08) then
@@ -679,6 +828,8 @@ local function odd_entry(r)
         size = maybe(r.int(0, 1e9)),
         transcript = r.chance(0.2) and { url = maybe("https://x.example/t.vtt"),
             kind = r.pick({ "vtt", "pdf", 3 }) } or nil,
+        chapters = r.chance(0.2) and { url = maybe(r.pick({ "https://x.example/c.json", "ftp://x/c" })),
+            type = maybe("application/json+chapters") } or nil,
     }
 end
 
@@ -701,6 +852,10 @@ local function check_queue(entries)
             check(Xml.valid_utf8(entry.last_error) == entry.last_error, "invalid UTF-8 in an error")
         end
         if entry.transcript then check(entry.transcript.kind ~= "pdf", "kept a transcript it cannot read") end
+        if entry.chapters then
+            check(entry.chapters.url:match("^https?://[^/%s]"), "kept chapters at " .. entry.chapters.url)
+            check(entry.chapters.type == nil or type(entry.chapters.type) == "string", "odd chapters type")
+        end
     end
 end
 
@@ -792,12 +947,14 @@ function targets.queue(r)
         for _, field in ipairs({ "guid", "feed_url", "url", "title", "attempts", "last_error", "failed" }) do
             check(other[field] == entry[field], "a reload changed " .. field)
         end
+        check((other.chapters and other.chapters.url) == (entry.chapters and entry.chapters.url),
+            "a reload changed the chapters")
     end
 end
 
 Fuzz.targets = targets
 
-local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "retention", "autorefresh", "queue" }
+local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

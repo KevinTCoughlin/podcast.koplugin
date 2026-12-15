@@ -734,6 +734,92 @@ UIManager:scheduleIn(1, function()
         assert(ok, err)
     end)
 
+    step("now playing shows the chapter and seeks between chapters", function()
+        local Chapters = require("feed.chapters")
+        local DataStorage = require("datastorage")
+        local stem = DataStorage:getDataDir() .. "/podcasts/smoke-chapters"
+        local fake = { download = function(_self, _url, path)
+            local handle = assert(io.open(path, "wb"))
+            handle:write('{"version":"1.2.0","chapters":[{"startTime":0,"title":"Cold open"},' ..
+                '{"startTime":95,"title":"Sponsor","toc":false},{"startTime":120,"title":"The interview"},' ..
+                '{"startTime":900,"title":"Listener mail"}]}')
+            handle:close()
+            return 100
+        end }
+        local path = assert(Chapters.fetch(fake, { url = "https://example.org/c.json" }, stem))
+        library:mark_chapters(episode, path)
+
+        player.state = "playing"
+        player.status.elapsed = "130"
+        local screen = NowPlaying.new{ player = player, library = library, episode = episode }
+        screen:show()
+        local text = screen:_status_text()
+        assert(text:find("Chapter 2/3: The interview", 1, true), "chapter missing from: " .. text)
+        local function chapter_button(label)
+            for _, row in ipairs(screen:_buttons()) do
+                for _, button in ipairs(row) do
+                    if button.text == require("gettext")(label) then return button end
+                end
+            end
+        end
+        local back, forward = chapter_button("« Chapter"), chapter_button("Chapter »")
+        assert(back and forward, "no chapter buttons on now playing")
+        local calls = player.backend.calls
+        local before = #calls
+        forward.callback()
+        assert(calls[before + 1] and calls[before + 1].verb == "seek_to" and calls[before + 1].arg == 900,
+            "next chapter did not seek to 900")
+        back.callback()
+        assert(calls[before + 2].arg == 120, "previous chapter did not go to this chapter's start")
+        screen:close()
+
+        -- A backend that cannot seek gets no chapter buttons, only the line.
+        local real = player.backend.capabilities
+        player.backend.capabilities = { pause = true, seek = false }
+        local still = NowPlaying.new{ player = player, library = library, episode = episode }
+        still:show()
+        local found
+        for _, row in ipairs(still:_buttons()) do
+            for _, button in ipairs(row) do
+                if button.text == require("gettext")("Chapter »") then found = true end
+            end
+        end
+        assert(not found, "chapter buttons on a backend that cannot seek")
+        assert(still:_status_text():find("The interview", 1, true), "the chapter line went with the buttons")
+        still:close()
+        player.backend.capabilities = real
+        library:episode(episode).chapters = nil
+        os.remove(path)
+    end)
+
+    step("chapters come from the MP3 itself when the feed has none", function()
+        local Chapters = require("feed.chapters")
+        local DataStorage = require("datastorage")
+        local dir = DataStorage:getDataDir() .. "/podcasts"
+        local id3 = "ID3\3\0\0"
+        local function u32(n)
+            return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256,
+                math.floor(n / 256) % 256, n % 256)
+        end
+        local function syncsafe(n)
+            return string.char(math.floor(n / 2097152) % 128, math.floor(n / 16384) % 128,
+                math.floor(n / 128) % 128, n % 128)
+        end
+        local function frame(id, body) return id .. u32(#body) .. "\0\0" .. body end
+        local frames = frame("CHAP", "a\0" .. u32(0) .. u32(1000) .. ("\255"):rep(8) ..
+            frame("TIT2", "\3First\0")) .. frame("CHAP", "b\0" .. u32(61000) .. u32(90000) ..
+            ("\255"):rep(8) .. frame("TIT2", "\1\255\254S\0e\0c\0o\0n\0d\0\0\0"))
+        local audio = dir .. "/smoke-id3.mp3"
+        local handle = assert(io.open(audio, "wb"))
+        handle:write(id3 .. syncsafe(#frames) .. frames .. ("\0"):rep(1000))
+        handle:close()
+        local path = Chapters.for_download({ download = function() return 0, "offline" end }, nil, audio,
+            dir .. "/smoke-id3")
+        assert(path, "no chapters kept from the ID3 tag")
+        local list = Chapters.load(path)
+        assert(#list == 2 and list[2].title == "Second" and list[2].start == 61, "chapters: " .. #list)
+    end)
+
     step("the episode actions offer a Transcript", function()
         local Transcript = require("feed.transcript")
         local episodes = Episodes.new{
