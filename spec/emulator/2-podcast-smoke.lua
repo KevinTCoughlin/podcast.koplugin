@@ -1645,6 +1645,164 @@ UIManager:scheduleIn(1, function()
         logger.warn("SMOKE SKIP: Audiobookshelf (set PODCAST_SMOKE_ABS_URL)")
     end
 
+    -- PODCAST_SMOKE_ABS_BOOKS_URL=http://127.0.0.1:… (a throwaway
+    -- Audiobookshelf with a book library holding a book of at least two
+    -- files in a series), with PODCAST_SMOKE_ABS_USER and
+    -- PODCAST_SMOKE_ABS_PASSWORD_FILE: the book lists, a book's detail, a
+    -- download of every file through the queue and, where mpv is installed,
+    -- a stream that crosses from the first file into the second.
+    local BOOKS_URL = os.getenv("PODCAST_SMOKE_ABS_BOOKS_URL")
+    if BOOKS_URL and BOOKS_URL ~= "" then
+        local books = {}
+        local function read_file(path)
+            local handle = path and io.open(path, "rb")
+            if not handle then return nil end
+            local text = handle:read("*a")
+            handle:close()
+            return text
+        end
+        local function restore()
+            local NetworkMgr = require("ui/network/manager")
+            if books.run_when_online then NetworkMgr.runWhenOnline = books.run_when_online end
+            if books.is_connected then NetworkMgr.isConnected = books.is_connected end
+            books.run_when_online, books.is_connected = nil, nil
+            if books.player then pcall(books.player.stop, books.player) end
+        end
+        cleanups[#cleanups + 1] = restore
+
+        step_when("Audiobookshelf books: signs in and lists a book library three ways", function()
+            return dl.view and dl.view.menu == nil and not require("queue").is_running()
+        end, function()
+            local password = (read_file(os.getenv("PODCAST_SMOKE_ABS_PASSWORD_FILE")) or ""):gsub("[\r\n]+$", "")
+            assert(password ~= "", "PODCAST_SMOKE_ABS_PASSWORD_FILE is empty or unreadable")
+            local DataStorage = require("datastorage")
+            local NetworkMgr = require("ui/network/manager")
+            local AbsAccount = require("abs.account")
+            local AbsSource = require("abs.source")
+            local AbsView = require("ui/abs")
+            books.run_when_online, books.is_connected = NetworkMgr.runWhenOnline, NetworkMgr.isConnected
+            NetworkMgr.runWhenOnline = function(_self, callback) callback() end
+            NetworkMgr.isConnected = function() return true end
+            books.library = Library.new{
+                path = DataStorage:getSettingsDir() .. "/podcast-abs-books-smoke.lua",
+                download_dir = DataStorage:getDataDir() .. "/podcasts-abs-books-smoke",
+            }
+            books.source = AbsSource.new{ path = DataStorage:getSettingsDir() .. "/podcast-abs-books.lua" }
+            local url, _why, insecure = AbsAccount.normalize_server(BOOKS_URL)
+            books.source.account:set_server(assert(url, "not a local server address"), insecure)
+            local client = books.source:client()
+            assert(client:login(os.getenv("PODCAST_SMOKE_ABS_USER") or "root", password))
+            books.source:keep(client)
+            books.sync = require("abs.sync").new{ library = books.library, source = books.source }
+            books.sync:attach()
+            local Podcasts = require("main")
+            local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+            plugin.library = books.library
+            plugin.abs = books.source
+            books.view = AbsView.new{
+                library = books.library, source = books.source, sync = books.sync,
+                user_agent = "podcast.koplugin-smoke/0.1",
+                get_player = function() return books.player end,
+                started = function(episode) books.started = episode end,
+                start_queue = function() return plugin:_start_queue() end,
+            }
+            books.view:browse()
+        end, 60)
+
+        step_when("Audiobookshelf books: by series, in series order, to a book's detail", function()
+            local menu = books.view and books.view.menu
+            return menu ~= nil and menu.item_table[1] and menu.item_table[1].view ~= nil
+        end, function()
+            local _ = require("gettext")
+            local menu = books.view.menu
+            local views = {}
+            for _index, item in ipairs(menu.item_table) do views[#views + 1] = item.view end
+            assert(table.concat(views, " ") == "title author series", "views: " .. table.concat(views, " "))
+            local by_series = menu.item_table[3]
+            menu:onMenuSelect(by_series)
+            local series_menu = books.view.menu
+            assert(series_menu ~= menu and series_menu.item_table[1].group, "no series list")
+            series_menu:onMenuSelect(series_menu.item_table[1])
+            local list = books.view.menu
+            local first = list.item_table[1]
+            assert(first.book and first.text:find("^#"), "a series' book without its number: " .. tostring(first.text))
+            logger.warn("SMOKE abs book row: " .. first.text .. " / " .. tostring(first.help_text))
+            list:onMenuSelect(first)
+        end, 30)
+
+        step_when("Audiobookshelf books: the book opens as one row, files and chapters on one timeline", function()
+            return books.view.episodes and books.view.episodes.menu ~= nil
+        end, function()
+            books.book = books.view.feed.episodes[1]
+            assert(#books.view.feed.episodes == 1, "a book is one row")
+            assert(books.book.tracks and #books.book.tracks >= 2, "not a book of several files")
+            assert(books.book.chapter_list and #books.book.chapter_list >= 2, "no chapters")
+            assert(books.book.description:find("Chapters", 1, true), "the detail has no chapters")
+            books.view.episodes:_download(books.book, books.view.feed)
+            assert(require("queue").is_running(), "the download did not start")
+        end, 60)
+
+        step_when("Audiobookshelf books: every file lands through the queue, chapters beside them", function()
+            return books.library:is_downloaded(books.book) and not require("queue").is_running()
+        end, function()
+            local files = assert(books.library:track_files(books.book), "the files are not recorded")
+            assert(#files == #books.book.tracks, #files .. " files")
+            for index, file in ipairs(files) do
+                local size = #assert(read_file(file))
+                assert(size == books.book.tracks[index].size, "file " .. index .. ": " .. size .. " bytes")
+            end
+            assert(books.library:chapters_path(books.book), "no chapters kept")
+            assert(not read_file(books.library.path):find(books.source.account.data.access_token, 1, true),
+                "a token in the library file")
+            -- Played from the stream, not the files: forget them.
+            books.library:forget_download(books.book)
+            assert(not read_file(files[2]), "a file outlived Delete download")
+            books.downloaded = true
+        end, 60)
+
+        step_when("Audiobookshelf books: a stream resumes in the first file and plays on into the second",
+            function() return books.downloaded end, function()
+            local Util = require("koaudio.util")
+            if not Util.has_command("mpv") then
+                skipped = skipped + 1
+                logger.warn("SMOKE SKIP: Audiobookshelf book stream (no mpv)")
+                return
+            end
+            local DataStorage = require("datastorage")
+            local run_dir = DataStorage:getDataDir() .. "/abs-books-smoke-run"
+            os.execute("mkdir -p '" .. run_dir .. "'")
+            books.player = require("multitrack").install(Player.new{ backend = "mpv", runtime_dir = run_dir })
+            books.boundary = books.book.tracks[1].duration
+            -- Four seconds before the end of the first file.
+            books.library:set_position(books.book, books.boundary - 4)
+            books.library:save()
+            -- Play checks the server's place first, in a subprocess: the
+            -- place here is the newer.
+            books.view.episodes:_play(books.book, true)
+
+            step_when("Audiobookshelf books: into the second file, the place counted on the whole book", function()
+                if books.started ~= books.book then return false end
+                books.player:tick()
+                local current = books.player.backend:current()
+                return current and current.index == 2 and books.player.state == "playing"
+                    and (tonumber(books.player.status.elapsed) or 0) >= books.boundary + 1
+            end, function()
+                local elapsed = tonumber(books.player.status.elapsed)
+                local total = tonumber(books.player.status.duration)
+                assert(math.abs(total - books.book.duration) <= 1, "duration " .. tostring(total))
+                assert(elapsed >= books.boundary and elapsed < books.boundary + 15, "at " .. tostring(elapsed))
+                local cmdline = read_file("/proc/" .. tostring(books.player.backend.inner.pid) .. "/cmdline") or ""
+                assert(not cmdline:find(books.source.account.data.access_token, 1, true), "the token on mpv's command line")
+                logger.warn(string.format("SMOKE abs book crossed into file 2 at %s of %s", elapsed, total))
+                books.player:stop()
+                restore()
+            end, 40)
+        end, 30)
+    else
+        skipped = skipped + 1
+        logger.warn("SMOKE SKIP: Audiobookshelf books (set PODCAST_SMOKE_ABS_BOOKS_URL)")
+    end
+
     step("plugin instantiates and registers a menu", function()
         local Podcasts = require("main")
         local registered

@@ -80,6 +80,7 @@ run_smoke() {
             PODCAST_SMOKE_OFFLINE="${PODCAST_SMOKE_OFFLINE:-0}" \
             PODCAST_SMOKE_MPV_URL="${PODCAST_SMOKE_MPV_URL:-}" \
             PODCAST_SMOKE_ABS_URL="${PODCAST_SMOKE_ABS_URL:-}" \
+            PODCAST_SMOKE_ABS_BOOKS_URL="${PODCAST_SMOKE_ABS_BOOKS_URL:-}" \
             PODCAST_SWITCH_BOOKS="$WORK_DIR/books" \
             ${vars[@]+"${vars[@]}"} \
             ./reader.lua -d "$WORK_DIR/books" > "$log" 2>&1

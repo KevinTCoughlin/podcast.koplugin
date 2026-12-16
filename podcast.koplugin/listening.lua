@@ -52,6 +52,7 @@ local logger = require("logger")
 local _ = require("gettext")
 
 local Library = require("library")
+local MultiTrack = require("multitrack")
 local NowPlaying = require("ui/nowplaying")
 local Player = require("koaudio.player")
 local SleepTimer = require("sleeptimer")
@@ -102,8 +103,10 @@ function Listening._reset_shared()
 end
 
 --- Builds the Player. A method, so specs can hand in a scripted backend.
+-- Its backend is wrapped so a book of several files plays as one
+-- (multitrack.lua); anything else goes through untouched.
 function Listening:_new_player()
-    return Player.new{ volume = 60 }
+    return MultiTrack.install(Player.new{ volume = 60 })
 end
 
 function Listening:get_player()

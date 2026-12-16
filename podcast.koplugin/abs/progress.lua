@@ -20,6 +20,12 @@ newer one, whatever the reader's clock says; if nothing changed here, the
 server's is; only when both changed are the server's `lastUpdate` and the
 time of the change here compared. See `Progress.resolve`.
 
+**Books** go through the same queue and the same rule. A book is one
+"episode" whose id is its item's (abs/client.lua), so its key is
+"<item id>/<item id>", and it is read and sent at `/api/me/progress/<item
+id>`, without an episode id; the server's progress for it has a null
+`episodeId`.
+
 Episode state gains two fields: `abs_at`, when the place last changed here
 (this device's clock), and `abs_seen` (the server's).
 
@@ -164,10 +170,12 @@ end
 
 --- One progress object from the server, checked: { item, episode, position,
 -- duration, finished, at } with `at` its `lastUpdate` in seconds (with the
--- milliseconds as a fraction), or nil.
+-- milliseconds as a fraction), or nil. A book's (no `episodeId`) has the
+-- item id as its episode.
 function Progress.parse(data)
     if type(data) ~= "table" then return nil end
     local item_id, episode_id = data.libraryItemId, data.episodeId
+    if episode_id == nil then episode_id = item_id end
     if not Client.valid_id(item_id) or not Client.valid_id(episode_id) then return nil end
     local last = non_negative(data.lastUpdate, 1e15)
     if not last or last <= 0 then return nil end
@@ -199,6 +207,23 @@ function Progress.parse_list(data, item_id)
         if parsed and parsed.item == item_id then
             local existing = out[parsed.episode]
             if not existing or parsed.at > existing.at then out[parsed.episode] = parsed end
+        end
+    end
+    return out
+end
+
+--- The server's progress for every book (`GET /api/me/progress`), checked:
+-- a map of item id → progress. Podcast episodes are left out.
+function Progress.parse_books(data)
+    local out = {}
+    local list = type(data) == "table" and data.mediaProgress
+    if type(list) ~= "table" then return out end
+    for index, raw in ipairs(list) do
+        if index > Progress.MAX_PULLED then break end
+        local parsed = Progress.parse(raw)
+        if parsed and parsed.item == parsed.episode then
+            local existing = out[parsed.item]
+            if not existing or parsed.at > existing.at then out[parsed.item] = parsed end
         end
     end
     return out
@@ -289,6 +314,8 @@ local STOP_KINDS = { network = true, signed_out = true, redirect = true, rate_li
 local DROP_KINDS = { not_found = true, denied = true, rejected = true }
 
 local function path_of(entry)
+    -- A book: no episode id.
+    if entry.episode == entry.item then return "/api/me/progress/" .. entry.item end
     return "/api/me/progress/" .. entry.item .. "/" .. entry.episode
 end
 
@@ -307,11 +334,20 @@ function Progress.fetch(client, item_id, episode_id)
 end
 
 --- The server's progress for every episode of a show: a map of episode id →
--- progress, or nil, err, kind.
+-- progress, or nil, err, kind. (For a book, the one entry is under its own
+-- id.)
 function Progress.fetch_show(client, item_id)
     local data, err, kind = client:request("GET", "/api/me/progress")
     if data == nil then return nil, err, kind end
     return Progress.parse_list(data, item_id)
+end
+
+--- The server's progress for every book: a map of item id → progress, or
+-- nil, err, kind.
+function Progress.fetch_books(client)
+    local data, err, kind = client:request("GET", "/api/me/progress")
+    if data == nil then return nil, err, kind end
+    return Progress.parse_books(data)
 end
 
 local function patch(client, entry, body)

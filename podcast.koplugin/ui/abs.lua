@@ -1,5 +1,6 @@
 --[[--
-Audiobookshelf in the menu: connecting, and browsing its podcast libraries.
+Audiobookshelf in the menu: connecting, and browsing its podcast and
+audiobook libraries.
 
 Kept apart from the RSS side on purpose. Tools → Podcasts → Audiobookshelf
 has its own entries; its lists are titled "Audiobookshelf · …"; and nothing
@@ -16,9 +17,18 @@ it is.
 Every request runs in a dismissable subprocess, as a feed does, and hands
 back the account if a token was refreshed on the way.
 
+A book library opens on a choice of three lists, all from one read of the
+library: by title, by author and by series (in series order). A book opens
+in the same episode list as a podcast episode, as its one row, so Play,
+Download, the queue, now playing, the speed and the sleep timer are the
+same; its show notes are the book's detail: author, narrator, series,
+length and its chapters. A book of several files plays and downloads as one
+(multitrack.lua, queue.lua).
+
 Listening progress (abs/sync.lua, abs/progress.lua): opening a show reads the
 server's places for its episodes along with the episodes, and Play checks the
-one episode again first, so a place left on another device is picked up;
+one episode again first, so a place left on another device is picked up
+(a book list reads the places of every book, so the list shows them);
 the newer place wins. The submenu sends what is waiting by hand, and says
 how much is.
 ]]
@@ -35,7 +45,9 @@ local Screen = require("device").screen
 local _ = require("gettext")
 
 local Account = require("abs.account")
+local Books = require("abs.books")
 local Client = require("abs.client")
+local DateTime = require("feed.datetime")
 local Progress = require("abs.progress")
 local Episodes = require("ui/episodes")
 
@@ -256,16 +268,23 @@ function AbsView:_menu(title, items, on_select)
     return self.menu
 end
 
---- The server's podcast libraries; straight to the shows when there is one.
+--- The server's libraries; straight to the shows or books when there is
+-- only one library.
 function AbsView:browse()
     if not self.source:signed_in() then return self:connect() end
     self:_call(_("Loading Audiobookshelf libraries…\n\nTap to cancel."), function(client)
+        local ChildProgress = require("abs.progress")
         local libraries, err, kind = client:libraries()
         if not libraries then return nil, err, kind end
-        if #libraries.podcasts == 1 then
+        if #libraries.podcasts == 1 and #libraries.books == 0 then
             local shows, shows_err, shows_kind = client:shows(libraries.podcasts[1].id)
             if not shows then return nil, shows_err, shows_kind end
             libraries.shows = shows
+        elseif #libraries.books == 1 and #libraries.podcasts == 0 then
+            local books, books_err, books_kind = client:books(libraries.books[1].id)
+            if not books then return nil, books_err, books_kind end
+            libraries.books_list = books
+            libraries.progress = ChildProgress.fetch_books(client)
         end
         return libraries
     end, function(libraries)
@@ -274,19 +293,28 @@ function AbsView:browse()
 end
 
 function AbsView:_show_libraries(libraries)
-    if #libraries.podcasts == 0 then
-        show_error(libraries.other > 0
-            and _("This server has no podcast libraries. Audiobook libraries are not supported yet.")
-            or _("This server has no libraries you can see."))
+    local books = libraries.books or {}
+    if #libraries.podcasts == 0 and #books == 0 then
+        show_error(_("This server has no podcast or audiobook libraries you can see."))
         return
     end
     if libraries.shows then return self:_show_shows(libraries.podcasts[1], libraries.shows) end
+    if libraries.books_list then
+        return self:_book_lists(books[1], libraries.books_list, libraries.progress)
+    end
     local items = {}
     for _index, library in ipairs(libraries.podcasts) do
-        items[#items + 1] = { text = library.name, library = library }
+        items[#items + 1] = { text = library.name, mandatory = _("Podcasts"), library = library }
+    end
+    for _index, library in ipairs(books) do
+        items[#items + 1] = { text = library.name, mandatory = _("Books"), library = library }
     end
     return self:_menu(AbsView.TITLE .. " \194\183 " .. (self.source:host() or ""), items, function(item)
-        self:open_library(item.library)
+        if item.library.kind == "book" then
+            self:open_book_library(item.library)
+        else
+            self:open_library(item.library)
+        end
     end)
 end
 
@@ -355,6 +383,141 @@ function AbsView:show_episodes(show)
         before_play = self.sync and function(episode, go) self:check_place(episode, go) end,
     }
     self.feed = { channel = { title = title }, episodes = show.episodes }
+    episodes:_show_list(self.feed)
+    self.episodes = episodes
+    return episodes
+end
+
+-- Books ------------------------------------------------------------------------------------
+
+--- Loads a book library's books, and the places in them.
+function AbsView:open_book_library(library)
+    self:_call(_("Loading books…\n\nTap to cancel."), function(client)
+        local ChildProgress = require("abs.progress")
+        local books, err, kind = client:books(library.id)
+        if not books then return nil, err, kind end
+        -- The list opens without the places if they cannot be read.
+        return { books = books, progress = ChildProgress.fetch_books(client) }
+    end, function(result)
+        self:_book_lists(library, result.books, result.progress)
+    end)
+end
+
+--- A book from the list as just enough of an episode for its state.
+local function book_episode(book)
+    return { feed_url = Client.feed_url(book.id), guid = book.id, duration = book.duration }
+end
+
+--- "Author · 11:02:15 · at 3:10:00" for a row.
+function AbsView:_describe_book(book, with_author)
+    local parts = {}
+    if with_author and book.author then parts[#parts + 1] = book.author end
+    local duration = DateTime.format_duration(book.duration)
+    if duration then parts[#parts + 1] = duration end
+    local episode = book_episode(book)
+    if self.library:is_played(episode) then
+        parts[#parts + 1] = _("finished")
+    else
+        local position = self.library:position(episode)
+        if position > 0 then parts[#parts + 1] = _("at ") .. (DateTime.format_duration(position) or "0:00") end
+    end
+    if self.library:is_downloaded(episode) then parts[#parts + 1] = _("downloaded") end
+    return table.concat(parts, "  \194\183  ")
+end
+
+--- The three ways into a book library: by title, author and series.
+function AbsView:_book_lists(library, books, progress)
+    if #books == 0 then
+        show_error(_("No books in this library yet."))
+        return
+    end
+    if self.sync and type(progress) == "table" then
+        local episodes = {}
+        for index, book in ipairs(books) do episodes[index] = book_episode(book) end
+        self.sync:apply_pulled(episodes, progress)
+    end
+    local authors = Books.by_author(books)
+    local series = Books.by_series(books)
+    local title = AbsView.TITLE .. " \194\183 " .. library.name
+    local items = { { text = _("By title"), mandatory = tostring(#books), view = "title" } }
+    if #authors > 0 then
+        items[#items + 1] = { text = _("By author"), mandatory = tostring(#authors), view = "author" }
+    end
+    if #series > 0 then
+        items[#items + 1] = { text = _("By series"), mandatory = tostring(#series), view = "series" }
+    end
+    self.books_view = { library = library, books = books, authors = authors, series = series }
+    return self:_menu(title, items, function(item)
+        if item.view == "title" then
+            self:_show_books(title, books, { with_author = true })
+        elseif item.view == "author" then
+            self:_show_groups(title .. " \194\183 " .. _("Authors"), authors, function(group)
+                self:_show_books(group.name, group.books)
+            end)
+        else
+            self:_show_groups(title .. " \194\183 " .. _("Series"), series, function(group)
+                local sorted, sequence_of = Books.series_order(group.books, group.name)
+                self:_show_books(group.name, sorted, { with_author = true, sequence_of = sequence_of })
+            end)
+        end
+    end)
+end
+
+function AbsView:_show_groups(title, groups, on_group)
+    local items = {}
+    for _index, group in ipairs(groups) do
+        items[#items + 1] = { text = group.name, mandatory = tostring(#group.books), group = group }
+    end
+    return self:_menu(title, items, function(item) on_group(item.group) end)
+end
+
+--- A list of books. `opts`: with_author, sequence_of(book) (a series' "#2").
+function AbsView:_show_books(title, books, opts)
+    opts = opts or {}
+    local items = {}
+    for _index, book in ipairs(books) do
+        local text = book.title
+        if opts.sequence_of then
+            local _number, sequence = opts.sequence_of(book)
+            if sequence then text = "#" .. sequence .. "  " .. text end
+        end
+        items[#items + 1] = { text = text, help_text = self:_describe_book(book, opts.with_author), book = book }
+    end
+    return self:_menu(AbsView.TITLE .. " \194\183 " .. title, items, function(item)
+        self:open_book(item.book)
+    end)
+end
+
+--- Loads a book, with the server's place in it, and opens it.
+function AbsView:open_book(book)
+    self:_call(_("Loading the book…\n\nTap to cancel."), function(client)
+        local ChildProgress = require("abs.progress")
+        local full, err, kind = client:book(book.id)
+        if not full then return nil, err, kind end
+        full.progress = ChildProgress.fetch(client, full.guid, full.guid) or nil
+        return full
+    end, function(full)
+        local progress = full.progress
+        full.progress = nil
+        if self.sync and progress then self.sync:apply_pulled({ full }, { [full.guid] = progress }) end
+        self:show_book(full)
+    end)
+end
+
+--- A book in the episode list, as its one row.
+function AbsView:show_book(book)
+    local title = AbsView.TITLE .. " \194\183 " .. book.title
+    local episodes = Episodes.new{
+        library = self.library,
+        subscription = { title = title, url = book.feed_url },
+        get_player = self.get_player,
+        started = self.started,
+        start_queue = self.start_queue,
+        user_agent = self.user_agent,
+        source = self.source,
+        before_play = self.sync and function(episode, go) self:check_place(episode, go) end,
+    }
+    self.feed = { channel = { title = title }, episodes = { book } }
     episodes:_show_list(self.feed)
     self.episodes = episodes
     return episodes

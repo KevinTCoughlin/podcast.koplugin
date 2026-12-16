@@ -389,16 +389,20 @@ describe("Client: tokens on every request", function()
 end)
 
 describe("Client: libraries, shows and episodes", function()
-    it("lists only podcast libraries and counts the rest", function()
+    it("lists podcast and book libraries apart, and counts the rest", function()
         local server = mock_server{ ["GET /api/libraries"] = { 200, Json.encode({ libraries = {
             { id = "lib-1", name = "Podcasts", mediaType = "podcast" },
             { id = "lib-2", name = "Books", mediaType = "book" },
+            { id = "lib-4", name = "Comics", mediaType = "comic" },
             { id = "lib 3", name = "Bad id", mediaType = "podcast" },
             { id = "lib-1", name = "Twice", mediaType = "podcast" },
         } }) } }
         local libraries = assert(signed_in_client(server):libraries())
         assert_.len(1, libraries.podcasts)
         assert_.equal("Podcasts", libraries.podcasts[1].name)
+        assert_.len(1, libraries.books)
+        assert_.equal("Books", libraries.books[1].name)
+        assert_.equal("book", libraries.books[1].kind)
         assert_.equal(1, libraries.other)
     end)
 

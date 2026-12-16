@@ -30,6 +30,8 @@ and debugged on a desktop.
     bin/kopod abs login https://abs.example.com --user me   (password on stdin)
     bin/kopod abs [status | libraries | shows [LIB] | episodes SHOW | logout]
     bin/kopod abs play SHOW EP [--seconds N] [--from T] | abs download SHOW EP
+    bin/kopod abs books [LIB] | abs book N | abs listen N [--seconds N] [--from T]
+    bin/kopod abs fetch N | abs book-progress N    (books: --library N among book libraries)
 
 State lives in $KOPOD_HOME (default ~/.kopod), not in KOReader's settings.
 Not shipped to devices.
@@ -47,6 +49,7 @@ local AbsClient = require("abs.client")
 local AbsSource = require("abs.source")
 local AbsProgress = require("abs.progress")
 local AbsSync = require("abs.sync")
+local MultiTrack = require("multitrack")
 local AutoRefresh = require("autorefresh")
 local Background = require("background")
 local Chapters = require("feed.chapters")
@@ -164,7 +167,12 @@ end
 -- `start_at` seeks once playback is actually running; seeking before the
 -- backend has opened the file is silently dropped.
 local function play_item(item, episode, start_at, speed)
-    local player = koaudio.Player.new{ volume = tonumber(flags.volume) or 60 }
+    -- A book of several files plays as one (multitrack.lua), from its place.
+    local player = MultiTrack.install(koaudio.Player.new{ volume = tonumber(flags.volume) or 60 })
+    if item.tracks then
+        item.start = start_at
+        start_at = nil
+    end
     if not player:is_usable() then die(player:unavailable_reason()) end
     print("backend: " .. tostring(player.backend_name))
     print("playing: " .. tostring(item.title))
@@ -681,6 +689,17 @@ elseif command == "abs" then
         local show = shows[tonumber(index) or 0] or die("no show " .. tostring(index))
         return check(client:show(show.id))
     end
+    local function book_library()
+        local libraries = check(client:libraries())
+        local wanted = tonumber(flags.library) or 1
+        return libraries.books[wanted]
+            or die(#libraries.books == 0 and "no book libraries on this server" or ("no book library " .. wanted))
+    end
+    local function book_at(index)
+        local books = check(client:books(book_library().id))
+        local book = books[tonumber(index) or 0] or die("no book " .. tostring(index))
+        return check(client:book(book.id))
+    end
     local function episode_at(show, index)
         return show.episodes[tonumber(index) or 0] or die("no episode " .. tostring(index))
     end
@@ -757,11 +776,95 @@ elseif command == "abs" then
     elseif action == "libraries" then
         local libraries = check(client:libraries())
         for index, library in ipairs(libraries.podcasts) do
-            print(string.format("%3d. %s", index, library.name))
+            print(string.format("%3d. %s (podcasts)", index, library.name))
+        end
+        for index, library in ipairs(libraries.books) do
+            print(string.format("%3d. %s (books)", index, library.name))
         end
         if libraries.other > 0 then
-            print(string.format("(%d audiobook libraries not shown: podcasts only)", libraries.other))
+            print(string.format("(%d libraries of another kind not shown)", libraries.other))
         end
+    elseif action == "books" then
+        if positional[3] then flags.library = positional[3] end
+        local library = book_library()
+        local books = check(client:books(library.id))
+        local progress = AbsProgress.fetch_books(client)
+        source:keep(client)
+        print(library.name)
+        for index, book in ipairs(books) do
+            local series = {}
+            for _, entry in ipairs(book.series) do
+                series[#series + 1] = entry.name .. (entry.sequence and (" #" .. entry.sequence) or "")
+            end
+            local server = progress and progress[book.id]
+            print(string.format("%3d. %s\n     %s", index, book.title, table.concat({
+                book.author or "", table.concat(series, ", "),
+                DateTime.format_duration(book.duration) or "?",
+                book.tracks and (book.tracks .. (book.tracks == 1 and " file" or " files")) or "",
+                server and ("server: " .. place_text(server.position, server.finished)) or "" }, "  ·  ")))
+        end
+    elseif action == "book" then
+        local book = book_at(positional[3])
+        print(book.title)
+        print(book.description or "")
+        print()
+        print(string.format("%s; %s", book.tracks and (#book.tracks .. " files") or "one file",
+            library:is_downloaded(book) and "downloaded" or "not downloaded"))
+    elseif action == "listen" then
+        local book = book_at(positional[3])
+        local files = book.tracks and library:track_files(book)
+        local path = library:download_path(book)
+        local item = { url = path or book.url, title = book.title, kind = "file" }
+        if files then
+            item.tracks = {}
+            for index, file in ipairs(files) do
+                item.tracks[index] = { url = file, duration = book.tracks[index].duration }
+            end
+        end
+        print(path and "playing downloaded files" or "streaming from Audiobookshelf")
+        if not path then check(source:stream_item(book, item)) end
+        if item.tracks then print(string.format("%d files, one timeline", #item.tracks)) end
+        local server = AbsProgress.fetch(client, book.guid, book.guid)
+        source:keep(client)
+        if server and sync:apply_pulled({ book }, { [book.guid] = server }) > 0 then
+            print("took the newer place from the server: " .. place_text(server.position, server.finished))
+        end
+        local start_at = library:position(book)
+        if flags.from then
+            local seconds, err = Scrub.parse_time(tostring(flags.from), book.duration)
+            start_at = seconds or die("--from: " .. tostring(err))
+        end
+        play_item(item, book, start_at, library:speed_for(book.feed_url))
+        sync:flush("stop", report)
+    elseif action == "fetch" then
+        local book = book_at(positional[3])
+        local ok, why = Queue.download_now(library, AbsSource.queue_episode(book))
+        if not ok then die("not downloaded: " .. tostring(why)) end
+        library:save()
+        Queue.start(library, {
+            run = Background.run_inline,
+            fetch = fetch,
+            headers_for = function(entry) return source:headers_for(entry) end,
+            on_item = function(entry, result)
+                if result.error then print(string.format("failed: %s: %s", entry.title, result.error)) end
+            end,
+        })
+        if not library:is_downloaded(book) then os.exit(1) end
+        for _, file in ipairs(library:track_files(book) or { library:download_path(book) }) do
+            print("downloaded: " .. file)
+        end
+        if library:chapters_path(book) then print("chapters: " .. library:chapters_path(book)) end
+    elseif action == "book-progress" then
+        local book = book_at(positional[3])
+        local server = AbsProgress.fetch(client, book.guid, book.guid)
+        source:keep(client)
+        local changed = server and sync:apply_pulled({ book }, { [book.guid] = server }) or 0
+        local queued = AbsProgress.pending(library)[AbsProgress.key(book.guid, book.guid)]
+        print(string.format("%s%s\n     here: %s   server: %s%s", book.title,
+            changed > 0 and "  (place taken from the server)" or "",
+            place_text(library:position(book), library:is_played(book)),
+            server and place_text(server.position, server.finished) or "-",
+            queued and "   (waiting to send)" or ""))
     elseif action == "shows" then
         if positional[3] then flags.library = positional[3] end
         local library = library_id()
@@ -853,7 +956,7 @@ elseif command == "abs" then
         end
     else
         die("usage: kopod abs <login|status|libraries|shows|episodes|play|resume|download|progress|"
-            .. "played|unplayed|sync|logout>")
+            .. "played|unplayed|sync|books|book|listen|fetch|book-progress|logout>")
     end
 
 elseif command == "parse" then

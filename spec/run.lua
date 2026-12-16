@@ -27,6 +27,7 @@ local specs = {
     "chapters_spec",
     "scrub_spec",
     "speed_spec",
+    "timeline_spec",
     "nowplaying_spec",
     "listening_spec",
     "sleeptimer_spec",
@@ -39,6 +40,7 @@ local specs = {
     "directory_spec",
     "abs_spec",
     "abs_progress_spec",
+    "abs_books_spec",
     "mpv_control_spec",
     "fuzz_spec",
 }

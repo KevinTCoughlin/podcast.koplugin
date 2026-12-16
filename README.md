@@ -213,8 +213,25 @@ next connection. The two sources stay apart: a server's shows are not
 subscriptions, so Refresh all, auto-refresh and auto-delete leave them
 alone (delete an Audiobookshelf download from its episode list), and
 they play at the default speed rather than one remembered per show.
-**Podcasts only for now**: audiobook libraries on the server are counted
-and skipped, not browsed.
+
+**Audiobook libraries** are listed beside the podcast ones. A book library
+opens on three lists, all from one read of the library: **By title**, **By
+author** and **By series** (in series order, "#2" before each title). A
+book opens in the same episode list, as its one row: **Play**,
+**Download**, the queue, now playing, the speed, the sleep timer and
+**Show notes**, which is the book's detail: author, narrator, series,
+length, how many files, the description and the chapters with their
+times. Audiobookshelf's chapters are the book's, shown on now playing and
+used by « Chapter », Chapter » and the end-of-chapter sleep timer. A book
+that is many files (a CD rip, an MP3 a chapter) plays as one: one
+position, one length, one scrubber across every file, and when a file
+ends the next one starts (`multitrack.lua`, which wraps whatever audio
+backend there is, so no backend needs to know about playlists). Seeking
+or ±30 s across a file boundary opens the file that holds the place.
+Downloading fetches the files one at a time through the queue, each with
+a fresh sign-in, and picks up at the file it was on if it stops; the
+book counts as downloaded once every file is in. Listening progress goes
+both ways as for podcasts (`/api/me/progress/<book>`).
 
 The password is sent once, to sign in, and never kept. What is kept is the
 token the server returns (an access token that lasts an hour, and a refresh
@@ -262,6 +279,13 @@ $ bin/kopod abs download 1 1
 $ bin/kopod abs play 1 2 --seconds 20
 $ bin/kopod abs progress 1          # places here and on the server
 $ bin/kopod abs sync                # send what waits
+$ bin/kopod abs books               # a book library: author, series, length, files
+  1. Book One
+     Ada Tone  ·  Sine Series #1  ·  3:10  ·  2 files  ·  server: 1:20
+$ bin/kopod abs book 1              # the detail, with the chapters
+$ bin/kopod abs listen 1 --seconds 20   # from the place, across files
+$ bin/kopod abs fetch 1             # every file, through the queue
+$ bin/kopod abs book-progress 1
 ```
 
 ```console
@@ -306,13 +330,17 @@ podcast.koplugin/
   net/fetch.lua      feed GET, and resumable episode download
   net/directory.lua  the iTunes Search API: search URL, bounded JSON reading
   abs/               Audiobookshelf as a second source
-    client.lua       its API: sign-in and refresh, libraries, shows, episodes
+    client.lua       its API: sign-in and refresh, libraries, shows, episodes,
+                     books (one episode each, its files laid end to end)
+    books.lua        a book library by author and by series
     account.lua      server address, tokens (never the password), 0600 file
     http.lua         JSON requests that keep the token off command lines
     source.lua       the sign-in for streams and queued downloads
     progress.lua     listening progress: whose place wins, the queue to send
     sync.lua         when the queue goes: pause, stop, sleep, connect, a minute
-  ui/abs.lua         connect, sign in, browse libraries and shows
+  ui/abs.lua         connect, sign in, browse libraries, shows and books
+  timeline.lua       one timeline over several files: place <-> file + offset
+  multitrack.lua     wraps the backend so a book of several files plays as one
   library.lua        subscriptions + per-episode state, as a Lua literal
   retention.lua      auto-delete: keep the latest N, delete played after D days
   autorefresh.lua    refresh on NetworkConnected; what is new since last time
@@ -433,6 +461,17 @@ podman run -d --name abs-test --memory 1g -p 127.0.0.1:13378:80 \
 
 then create the root user and a podcast library in its web UI (or with
 `POST /init`, `/api/libraries` and `/api/podcasts`). CI leaves it unset.
+
+`PODCAST_SMOKE_ABS_BOOKS_URL` (with the same user and password file) adds
+steps against a book library holding a book of at least two files in a
+series: the three lists, the series in order, the book as one row with its
+files and chapters, a download of every file through the queue (each the
+size the server says, chapters kept beside them, all deleted by Delete
+download) and, with mpv, a stream that starts four seconds before the end
+of the first file and has to be playing in the second, at the right place
+on the whole book, with the token off mpv's command line. A couple of
+`ffmpeg -f lavfi -i sine=…` tones in `Author/Series/Book/` folders make the
+book; Audiobookshelf reads the series from the folders.
 
 ## Installing on a device
 

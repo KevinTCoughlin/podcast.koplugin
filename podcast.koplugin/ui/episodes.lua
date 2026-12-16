@@ -370,6 +370,11 @@ function Episodes:_play(episode, resume, checked)
 
     local state = self.library:episode(episode)
     local downloaded = state.path and Fetch.file_size(state.path) > 0
+    -- A book of several files is downloaded when every file is.
+    local files = type(episode.tracks) == "table" and self.library:track_files(episode)
+    if type(episode.tracks) == "table" then
+        downloaded = files and #files == #episode.tracks or false
+    end
 
     -- Streaming is the fallback, not the default: downloading once and playing
     -- with the radio off is the whole reason to use a podcast client on an
@@ -382,6 +387,13 @@ function Episodes:_play(episode, resume, checked)
         end
     end
     local item = { url = source, title = episode.title, kind = "file" }
+    if downloaded and files then
+        -- Played as one (multitrack.lua).
+        item.tracks = {}
+        for index, path in ipairs(files) do
+            item.tracks[index] = { url = path, duration = episode.tracks[index].duration }
+        end
+    end
     if not downloaded and self.source then
         -- The sign-in an Audiobookshelf stream needs, as request headers.
         local ok, why = self.source:stream_item(episode, item, player)
@@ -397,14 +409,17 @@ function Episodes:_play(episode, resume, checked)
         player:set_speed(self.library:speed_for(episode.feed_url))
     end
 
+    local start_at = resume and self.library:position(episode) or 0
+    -- A book of several files opens at the right file and place itself.
+    if item.tracks then item.start = start_at end
+
     local ok, err = player:play(item)
     if not ok then
         show_error(_("Could not play this episode.\n\n") .. tostring(err))
         return
     end
 
-    local start_at = resume and self.library:position(episode) or 0
-    if start_at > 5 and player.backend.seek_to then
+    if start_at > 5 and not item.tracks and player.backend.seek_to then
         -- Seeking before the backend has opened the file is dropped, so wait
         -- for it to report that it is actually playing.
         local attempts = 0

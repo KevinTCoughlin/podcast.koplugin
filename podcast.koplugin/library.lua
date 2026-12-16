@@ -375,25 +375,77 @@ function Library:episode_path(episode)
         :gsub("[^%w%-%._]", "_")
         :sub(-96)
     if episode.feed_url then stem = feed_tag(episode.feed_url) .. "-" .. stem end
-    local extension = (tostring(episode.url):gsub("[?#].*$", ""):match("%.([%w]+)$") or "mp3")
+    -- An Audiobookshelf file's URL has no extension; the server says it.
+    local extension = type(episode.ext) == "string" and episode.ext:match("^%w+$")
+        or (tostring(episode.url):gsub("[?#].*$", ""):match("%.([%w]+)$") or "mp3")
     if #extension > 5 then extension = "mp3" end
     return self.download_dir .. "/" .. stem .. "." .. extension:lower()
 end
 
-function Library:is_downloaded(episode)
-    local state = lookup(self, episode)
-    if not state or not state.path then return false end
-    local handle = io.open(state.path, "rb")
+local function exists(path)
+    local handle = type(path) == "string" and io.open(path, "rb")
     if not handle then return false end
     handle:close()
     return true
 end
 
+--- A book's downloaded files as its state records them (`track_paths`), or
+-- nil: only a list of paths inside the download folder counts.
+local function recorded_tracks(self, state)
+    local paths = state and state.track_paths
+    if type(paths) ~= "table" or #paths == 0 then return nil end
+    for _, path in ipairs(paths) do
+        if not self:in_download_dir(path) then return nil end
+    end
+    return paths
+end
+
+function Library:is_downloaded(episode)
+    local state = lookup(self, episode)
+    if not state or not state.path then return false end
+    local tracks = recorded_tracks(self, state)
+    if tracks then
+        for _, path in ipairs(tracks) do
+            if not exists(path) then return false end
+        end
+        return true
+    end
+    return exists(state.path)
+end
+
+--- Where each file of a book of several (`episode.tracks`) goes: beside
+-- where its one file would, numbered in order, each with its own extension.
+function Library:track_paths(episode)
+    local base = self:episode_path(episode):gsub("%.[%w]+$", "")
+    local paths = {}
+    for index, track in ipairs(episode.tracks or {}) do
+        local ext = type(track.ext) == "string" and track.ext:match("^%w+$") and #track.ext <= 5 and track.ext
+            or "mp3"
+        paths[index] = string.format("%s-%03d.%s", base, index, ext:lower())
+    end
+    return paths
+end
+
+--- A downloaded book's files, in order, when every one is on disk; else nil.
+-- nil for anything but a book of several files.
+function Library:track_files(episode)
+    local state = lookup(self, episode)
+    local paths = recorded_tracks(self, state)
+    if not paths then return nil end
+    for _, path in ipairs(paths) do
+        if not exists(path) then return nil end
+    end
+    return paths
+end
+
 --- Records a finished download. The title goes into its state too, so
--- retention can say what it deleted without the feed at hand.
-function Library:mark_downloaded(episode, path, size)
+-- retention can say what it deleted without the feed at hand. A book of
+-- several files passes them all as `track_paths`; `path` is the first.
+function Library:mark_downloaded(episode, path, size, track_paths)
     local state = self:episode(episode)
     state.path = path
+    state.track_paths = track_paths
+    state.tracks_done, state.partial_tracks = nil, nil
     state.size = size
     state.downloaded_at = os.time()
     if type(episode.title) == "string" then state.title = episode.title end
@@ -438,6 +490,15 @@ function Library:forget_download(episode)
     if state.path and not shared_download(self, state.path, state) then
         os.remove(state.path)
     end
+    -- A book's other files, and any finished before a download stopped.
+    local tracks = recorded_tracks(self, state) or {}
+    for _, path in ipairs(type(state.partial_tracks) == "table" and state.partial_tracks or {}) do
+        if self:in_download_dir(path) then tracks[#tracks + 1] = path end
+    end
+    for _, path in ipairs(tracks) do
+        if path ~= state.path then os.remove(path) end
+    end
+    state.track_paths, state.partial_tracks, state.tracks_done = nil, nil, nil
     -- Only ever files this plugin wrote beside the audio (Transcript.fetch,
     -- Chapters.keep).
     if state.transcript and self:in_download_dir(state.transcript) then
@@ -690,11 +751,33 @@ function Library.slim_episode(episode, feed_url)
         duration = finite(episode.duration),
         size = finite(episode.size),
     }
+    if type(episode.ext) == "string" and #episode.ext <= 5 and episode.ext:match("^%w+$") then
+        slim.ext = episode.ext
+    end
     if slim.duration and slim.duration < 0 then slim.duration = nil end
     if slim.size and slim.size < 0 then slim.size = nil end
     local chapters = episode.chapters
     if type(chapters) == "table" and http_url(chapters.url) then
         slim.chapters = { url = chapters.url, type = short_string(chapters.type, 200) }
+    end
+    -- A book of several files: each one, in order. One that cannot be used
+    -- makes the book unusable (every position after it would be wrong).
+    if episode.tracks ~= nil then
+        local tracks = type(episode.tracks) == "table" and episode.tracks or {}
+        if #tracks < 1 or #tracks > 2000 then return nil end
+        slim.tracks = {}
+        for index, track in ipairs(tracks) do
+            local duration = type(track) == "table" and finite(track.duration)
+            if not duration or duration <= 0 or not http_url(track.url) then return nil end
+            local size = finite(track.size)
+            local ext = type(track.ext) == "string" and #track.ext <= 5 and track.ext:match("^%w+$") or nil
+            slim.tracks[index] = { url = track.url, duration = duration, size = size and size >= 0 and size or nil,
+                ext = ext }
+        end
+    end
+    -- A book's chapters, which come with it rather than from a URL.
+    if type(episode.chapter_list) == "table" then
+        slim.chapter_list = require("feed.chapters").normalize(episode.chapter_list)
     end
     local transcript = episode.transcript
     if type(transcript) == "table" and http_url(transcript.url)
