@@ -112,8 +112,10 @@ function UpNext.find(library, episode)
         or type(episode.guid) ~= "string" then
         return nil
     end
+    -- An episode table from before a permanent redirect has the old URL.
+    local feed_url = library.current_feed_url and library:current_feed_url(episode.feed_url) or episode.feed_url
     for index, entry in ipairs(UpNext.entries(library)) do
-        if entry.feed_url == episode.feed_url and entry.guid == episode.guid then return index, entry end
+        if entry.feed_url == feed_url and entry.guid == episode.guid then return index, entry end
     end
     return nil
 end
@@ -127,6 +129,8 @@ end
 function UpNext.add(library, episode, now)
     local entry = Library.slim_episode(episode)
     if not entry then return false, "invalid" end
+    -- An episode table from before a permanent redirect has the old URL.
+    if library.current_feed_url then entry.feed_url = library:current_feed_url(entry.feed_url) end
     if UpNext.contains(library, entry) then return false, "queued" end
     local entries = UpNext.entries(library)
     if #entries >= UpNext.MAX_ENTRIES then return false, "full" end

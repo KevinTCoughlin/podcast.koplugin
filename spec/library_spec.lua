@@ -339,3 +339,229 @@ describe("Library download paths (fuzz findings)", function()
         assert_.nil_(io.open(shared, "r"))
     end)
 end)
+
+describe("Library redirects: everything keyed by the feed's URL follows", function()
+    local Queue = require("queue")
+    local UpNext = require("upnext")
+    local OLD, NEW = "http://x.org/feed", "https://x.org/feed"
+
+    local function slim(feed_url, guid)
+        return { guid = guid or "g1", feed_url = feed_url, url = "http://x.org/" .. (guid or "g1") .. ".mp3",
+            title = "Episode", duration = 600 }
+    end
+
+    it("moves the download queue and up next to the new URL", function()
+        local library = fresh_library()
+        library:subscribe(OLD, { title = "Show" })
+        assert_.truthy(Queue.add(library, slim(OLD), 1))
+        assert_.truthy(UpNext.add(library, slim(OLD), 1))
+        library:rename_feed(OLD, NEW)
+        assert_.truthy(Queue.contains(library, slim(NEW)), "the queued download was left under the old URL")
+        assert_.truthy(UpNext.contains(library, slim(NEW)), "up next was left under the old URL")
+        assert_.equal(NEW, Queue.entries(library)[1].feed_url)
+        assert_.equal(NEW, UpNext.entries(library)[1].feed_url)
+    end)
+
+    it("keeps one entry, in the earlier place, when both URLs were listed", function()
+        local library = fresh_library()
+        library:subscribe(OLD, { title = "Show" })
+        UpNext.add(library, slim(NEW, "a"), 1)
+        UpNext.add(library, slim(OLD, "b"), 1)
+        UpNext.add(library, slim(OLD, "a"), 1)
+        UpNext.entries(library)   -- checked, and so cached, before the move
+        library:rename_feed(OLD, NEW)
+        local entries = UpNext.entries(library)
+        assert_.len(2, entries)
+        assert_.equal("a", entries[1].guid)
+        assert_.equal("b", entries[2].guid)
+    end)
+
+    it("saves the moved lists, and they read back under the new URL", function()
+        local library, dir = fresh_library()
+        library:subscribe(OLD, { title = "Show" })
+        Queue.add(library, slim(OLD), 1)
+        UpNext.add(library, slim(OLD, "u"), 1)
+        library:rename_feed(OLD, NEW)
+        library:save()
+        local reloaded = Library.new{ path = dir .. "/library.lua", download_dir = dir .. "/episodes" }
+        assert_.truthy(Queue.contains(reloaded, slim(NEW)))
+        assert_.truthy(UpNext.contains(reloaded, slim(NEW, "u")))
+    end)
+
+    it("lets an episode table from before the move (the one playing) write under the new URL", function()
+        local library = fresh_library()
+        library:subscribe(OLD, { title = "Show" })
+        local playing = slim(OLD)
+        library:set_position(playing, 30)
+        UpNext.add(library, slim(OLD, "next"), 1)
+        library:rename_feed(OLD, NEW)
+        library:set_position(playing, 90)
+        assert_.equal(90, library:position(slim(NEW)), "the position went under the old URL")
+        assert_.nil_(library.data.episodes_by_feed[OLD], "state was recreated under the old URL")
+        assert_.truthy(UpNext.remove_episode(library, slim(OLD, "next")), "up next did not find it")
+        library:set_played(playing, true)
+        assert_.truthy(library:is_played(slim(NEW)))
+    end)
+
+    it("records a running download that finishes after the move under the new URL", function()
+        local library = fresh_library()
+        library:subscribe(OLD, { title = "Show" })
+        local queued = slim(OLD)
+        Queue.add(library, queued, 1)
+        local entry = Queue.entries(library)[1]
+        library:rename_feed(OLD, NEW)
+        -- What the run does when the download it started before the move ends.
+        library:mark_downloaded(entry, library.download_dir .. "/x.mp3", 10)
+        assert_.truthy(Queue.remove_episode(library, entry), "the finished download stayed queued")
+        assert_.equal(library.download_dir .. "/x.mp3", library:episode(slim(NEW)).path)
+        Queue.add(library, slim(OLD, "f"), 1)
+        local failing = Queue.entries(library)[1]
+        library:rename_feed(NEW, "https://y.org/feed")
+        assert_.truthy(Queue.record_failure(library, failing, "boom", false), "a failure was not recorded")
+    end)
+
+    it("follows a chain of moves, and a move back", function()
+        local library = fresh_library()
+        library:subscribe(OLD, { title = "Show" })
+        local playing = slim(OLD)
+        library:rename_feed(OLD, NEW)
+        library:rename_feed(NEW, "https://z.org/feed")
+        assert_.equal("https://z.org/feed", library:current_feed_url(OLD))
+        library:rename_feed("https://z.org/feed", OLD)
+        assert_.equal(OLD, library:current_feed_url(NEW))
+        assert_.equal(OLD, library:current_feed_url(OLD))
+        library:set_position(playing, 12)
+        assert_.equal(12, library:position(slim(OLD)))
+    end)
+
+    it("merges state that is under both URLs: played wins, else the later place", function()
+        local library = fresh_library()
+        library:subscribe(OLD, { title = "Old" })
+        library:subscribe(NEW, { title = "New" })
+        library:set_played(slim(OLD, "p"), true)
+        library:set_position(slim(NEW, "p"), 40)
+        library:set_position(slim(OLD, "q"), 300)
+        library:set_position(slim(NEW, "q"), 20)
+        library:mark_downloaded(slim(OLD, "d"), library.download_dir .. "/d.mp3", 5)
+        library:set_position(slim(NEW, "d"), 1)
+        library:rename_feed(OLD, NEW)
+        assert_.truthy(library:is_played(slim(NEW, "p")), "the played mark was lost")
+        assert_.equal(300, library:position(slim(NEW, "q")))
+        assert_.equal(library.download_dir .. "/d.mp3", library:episode(slim(NEW, "d")).path,
+            "the download was forgotten, and its file left behind")
+    end)
+end)
+
+describe("Library file corruption", function()
+    local function write(path, text)
+        local handle = assert(io.open(path, "wb"))
+        handle:write(text)
+        handle:close()
+    end
+    local function read(path)
+        local handle = io.open(path, "rb")
+        if not handle then return nil end
+        local text = handle:read("*a")
+        handle:close()
+        return text
+    end
+
+    it("sets a file that does not read aside instead of saving over it", function()
+        local library, dir = fresh_library()
+        library:subscribe("http://x/a", { title = "A" })
+        library:save()
+        local path = dir .. "/library.lua"
+        local good = read(path)
+        write(path, good:sub(1, #good - 20))
+        local reloaded = Library.new{ path = path }
+        reloaded:save()
+        assert_.equal(good:sub(1, #good - 20), read(path .. ".corrupt"), "the damaged file was lost")
+    end)
+
+    it("falls back on the copy the last save kept", function()
+        local library, dir = fresh_library()
+        local path = dir .. "/library.lua"
+        library:subscribe("http://x/a", { title = "A" })
+        library:save()
+        library:subscribe("http://x/b", { title = "B" })
+        library:save()
+        assert_.truthy(read(path .. ".old"), "no copy kept")
+        -- A power cut on FAT can leave the file empty.
+        write(path, "")
+        local reloaded = Library.new{ path = path }
+        assert_.len(1, reloaded:subscriptions(), "the subscriptions were lost")
+        assert_.equal("http://x/a", reloaded:subscriptions()[1].url)
+        -- A crash between the save's two renames leaves no file at all.
+        os.remove(path)
+        os.remove(path .. ".corrupt")
+        reloaded = Library.new{ path = path }
+        assert_.len(1, reloaded:subscriptions())
+    end)
+
+    it("reads a library with values of the wrong type without raising", function()
+        local _, dir = fresh_library()
+        local path = dir .. "/library.lua"
+        write(path, [[return { subscriptions = { "x", 5, { url = 7 }, { url = "http://x/a", title = "A" } },
+            episodes_by_feed = { ["http://x/a"] = { g = 5, h = { position = 9 } }, [3] = {}, b = "x" },
+            episode_state = "nope" }]])
+        local ok, err = pcall(function()
+            local library = Library.new{ path = path }
+            assert_.deep_equal({ "http://x/a" }, library:feed_urls())
+            assert_.equal(0, library:position({ guid = "g", feed_url = "http://x/a" }))
+            assert_.equal(9, library:position({ guid = "h", feed_url = "http://x/a" }))
+            assert_.equal(0, library:position({ guid = "g" }))
+            library:set_played({ guid = "g", feed_url = "http://x/a" }, true)
+            assert_.truthy(library:save())
+        end)
+        assert_.truthy(ok, err)
+        ok, err = pcall(function()
+            write(path, "return { subscriptions = 'x', episodes_by_feed = 5 }")
+            local library = Library.new{ path = path }
+            library:subscribe("http://x/b", {})
+            library:position({ guid = "g", feed_url = "u" })
+        end)
+        assert_.truthy(ok, err)
+    end)
+
+    it("gives the file nothing to call", function()
+        local _, dir = fresh_library()
+        local path = dir .. "/library.lua"
+        write(path, "os.remove(" .. string.format("%q", dir .. "/canary") .. ") return { subscriptions = {} }")
+        write(dir .. "/canary", "x")
+        Library.new{ path = path }
+        assert_.truthy(read(dir .. "/canary"), "the library file ran code")
+    end)
+
+    it("leaves the file whole when two processes save it at once", function()
+        local _, dir = fresh_library()
+        local path = dir .. "/race.lua"
+        local here = debug.getinfo(1, "S").source:match("^@(.*)/spec/[^/]+$") or "."
+        local script = dir .. "/writer.lua"
+        write(script, [[
+package.path = arg[1] .. "/podcast.koplugin/?.lua;" .. package.path
+local Library = require("library")
+local text = "return " .. string.format("%q", string.rep(arg[3], 200000))
+local failed = 0
+for _ = 1, 40 do
+    if not Library.write_atomically(arg[2], text) then failed = failed + 1 end
+end
+io.write(failed, " ")
+]])
+        local function quote(text) return "'" .. text:gsub("'", "'\\''") .. "'" end
+        local command = string.format("(luajit %s %s %s A & luajit %s %s %s B & wait)",
+            quote(script), quote(here), quote(path), quote(script), quote(here), quote(path))
+        local pipe = io.popen(command)
+        local failures = pipe:read("*a")
+        pipe:close()
+        -- A failed write is not harmless: the feed cache forgets the feed,
+        -- deleting its body, when it cannot write one.
+        assert_.equal("0 0 ", failures, "writes failed (each writer's count)")
+        local chunk = loadfile(path)
+        assert_.truthy(chunk, "the file was left broken")
+        local value = chunk()
+        assert_.truthy(value == string.rep("A", 200000) or value == string.rep("B", 200000),
+            "the two writers' bytes were mixed")
+        local leftovers = io.popen("ls " .. quote(dir)):read("*a")
+        assert_.falsy(leftovers:find("%.tmp"), "a temporary file was left: " .. leftovers)
+    end)
+end)

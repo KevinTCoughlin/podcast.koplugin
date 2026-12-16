@@ -43,6 +43,12 @@ end
 local function to_epoch(year, month, day, hour, minute, second, offset_seconds)
     if not (year and month and day) then return nil end
     if month < 1 or month > 12 or day < 1 or day > 31 then return nil end
+    -- "25:99:99" is not a time; taken as one it moved the episode a day on.
+    -- 24:00:00 is the end of the day, and 60 a leap second.
+    hour, minute, second = hour or 0, minute or 0, second or 0
+    if hour > 24 or minute > 59 or second > 60 or (hour == 24 and (minute > 0 or second > 0)) then
+        return nil
+    end
     return days_from_civil(year, month, day) * 86400
         + (hour or 0) * 3600 + (minute or 0) * 60 + (second or 0)
         - (offset_seconds or 0)
@@ -53,6 +59,8 @@ local function parse_offset(text)
     if not text or text == "" then return 0 end
     text = text:gsub("%s", "")
     local sign, hours, minutes = text:match("^([+%-])(%d%d):?(%d%d)$")
+    -- Real offsets run from -12:00 to +14:00; "+9999" is noise, read as UTC.
+    if sign and (tonumber(hours) > 14 or tonumber(minutes) > 59) then return 0 end
     if sign then
         local seconds = tonumber(hours) * 3600 + tonumber(minutes) * 60
         return (sign == "-") and -seconds or seconds
@@ -62,21 +70,27 @@ local function parse_offset(text)
     return 0
 end
 
---- RFC 822 / 2822: "Tue, 15 Jan 2026 04:47:54 +0000" (weekday optional).
+--- RFC 822 / 2822: "Tue, 15 Jan 2026 04:47:54 +0000". The weekday is
+-- optional, and is also read spelt out ("Tuesday,") or without its comma,
+-- as feeds write it; a two-digit year is RFC 822's own, 00-49 being 20xx.
 function DateTime.parse_rfc822(text)
     if type(text) ~= "string" then return nil end
-    local body = text:gsub("^%s*%a%a%a%s*,%s*", ""):gsub("^%s+", "")
+    local body = text:gsub("^%s*%a+%s*,?%s*(%d)", "%1"):gsub("^%s+", "")
     local day, month_name, year, hour, minute, second, zone =
-        body:match("^(%d%d?)%s+(%a%a%a)%a*%s+(%d%d%d%d)%s+(%d%d?):(%d%d):?(%d?%d?)%s*(.*)$")
+        body:match("^(%d%d?)%s+(%a%a%a)%a*%s+(%d%d%d?%d?)%s+(%d%d?):(%d%d):?(%d?%d?)%s*(.*)$")
     if not day then
         -- No time component at all, which some feeds do.
-        day, month_name, year = body:match("^(%d%d?)%s+(%a%a%a)%a*%s+(%d%d%d%d)")
+        day, month_name, year = body:match("^(%d%d?)%s+(%a%a%a)%a*%s+(%d%d%d?%d?)%f[%D]")
         if not day then return nil end
         hour, minute, second, zone = 0, 0, 0, ""
     end
     local month = MONTHS[month_name:lower()]
     if not month then return nil end
-    return to_epoch(tonumber(year), month, tonumber(day),
+    -- Three digits is RFC 2822's obsolete form: 1900 plus it.
+    if #year == 3 then return nil end
+    year = tonumber(year)
+    if year < 100 then year = year + (year < 50 and 2000 or 1900) end
+    return to_epoch(year, month, tonumber(day),
         tonumber(hour) or 0, tonumber(minute) or 0, tonumber(second) or 0,
         parse_offset(zone))
 end
@@ -85,7 +99,7 @@ end
 function DateTime.parse_iso8601(text)
     if type(text) ~= "string" then return nil end
     local year, month, day, hour, minute, second, zone =
-        text:match("^%s*(%d%d%d%d)%-(%d%d)%-(%d%d)[Tt ](%d%d):(%d%d):?(%d?%d?)%.?%d*%s*(.*)$")
+        text:match("^%s*(%d%d%d%d)%-(%d%d)%-(%d%d)[Tt ](%d%d):(%d%d):?(%d?%d?)[.,]?%d*%s*(.*)$")
     if not year then
         year, month, day = text:match("^%s*(%d%d%d%d)%-(%d%d)%-(%d%d)%s*$")
         if not year then return nil end

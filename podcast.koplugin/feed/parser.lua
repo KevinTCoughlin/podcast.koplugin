@@ -22,8 +22,15 @@ local DateTime = require("feed.datetime")
 local Transcript = require("feed.transcript")
 local Url = require("feed.url")
 local Xml = require("feed.xml")
+local sha256 = require("feed.sha256")
 
 local Parser = {}
+
+--- The most episodes one parse returns, whatever `opts.max_episodes` says.
+-- Each costs about a kilobyte of Lua tables before its show notes, so a
+-- hostile feed of 32 MB of bare `<item>`s was a million of them and a
+-- gigabyte of memory. The longest real feeds run to a few thousand.
+Parser.MAX_EPISODES = 10000
 
 --- Enclosure MIME types we will play. Checked as a prefix so `audio/mpeg` and
 -- `audio/mpeg3` both pass; video podcasts are excluded on purpose, since no
@@ -154,6 +161,36 @@ function Parser.strip_html(text)
     return trim((stripped:gsub("[ \t]+", " "):gsub("\n%s*\n%s*\n+", "\n\n")))
 end
 
+--- Gives a repeated guid a name of its own, the way podr-service's
+-- `_distinct_guids` and podr's `toFeedItem` do, so all three agree.
+--
+-- Feeds do repeat a guid, for a rerun or a copied item. Episode state, the
+-- download's file name, the queue and up next are all keyed by feed and guid,
+-- so two items with one guid shared a played mark, a resume point and a
+-- download: the second played the first's audio. The first item keeps its
+-- guid; a repeat gets `guid#` and the first 12 hex digits of the SHA-256 of
+-- its audio URL (else its date, else its title), plus `-2`, `-3` for
+-- identical copies in feed order. That depends only on items before it, so
+-- it stays the same however many episodes come out after it, and a capped
+-- parse names its items as a full one does.
+local function distinct_guid(episode, raw, used)
+    local guid = episode.guid
+    if used[guid] then
+        local what = raw.url or raw.published_raw or raw.title or ""
+        local stem = guid .. "#" .. sha256(what):sub(1, 12)
+        guid = stem
+        local copy = 1
+        while used[guid] do
+            copy = copy + 1
+            guid = stem .. "-" .. copy
+        end
+        episode.guid = guid
+    end
+    used[guid] = true
+end
+
+Parser.distinct_guid = distinct_guid
+
 local function finish_episode(raw, opts)
     if not raw.url then return nil end
 
@@ -214,7 +251,9 @@ end
 -- each episode as its identity; it defaults to `base_url`.
 function Parser.parse(document, opts)
     opts = opts or {}
-    if type(document) ~= "string" or not document:find("<", 1, true) then
+    if type(document) ~= "string" then return nil, "not an XML document" end
+    document = Xml.to_utf8(document)
+    if not document:find("<", 1, true) then
         return nil, "not an XML document"
     end
 
@@ -238,6 +277,9 @@ function Parser.parse(document, opts)
     -- <br>), so a close pops back to its matching open rather than trusting
     -- that the nesting is balanced.
     local bases = { { base = opts.base_url } }
+    -- Guids handed out so far (see distinct_guid).
+    local used_guids = {}
+    local max_episodes = math.min(tonumber(opts.max_episodes) or Parser.MAX_EPISODES, Parser.MAX_EPISODES)
     local function base() return bases[#bases].base end
     local function absolute(reference) return Url.resolve(base(), reference) end
 
@@ -354,10 +396,13 @@ function Parser.parse(document, opts)
         elseif event.type == "close" then
             if name == "item" or name == "entry" then
                 local episode = finish_episode(item or {}, episode_opts)
-                if episode then episodes[#episodes + 1] = episode end
+                if episode then
+                    distinct_guid(episode, item, used_guids)
+                    episodes[#episodes + 1] = episode
+                end
                 item = nil
                 current_tag, text_chunks, markup_depth = nil, nil, 0
-                if opts.max_episodes and #episodes >= opts.max_episodes then
+                if #episodes >= max_episodes then
                     break
                 end
 

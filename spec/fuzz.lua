@@ -74,6 +74,14 @@ app or a hand-edited file wrote.
              any order: places are well formed and this show's, never past
              the end, the queue is within its cap, oldest first, one entry
              per episode, and the same after a save and reload
+  guids      feeds whose guids repeat, mutated now and then: every episode's
+             guid is unique, and a capped parse names its episodes as the
+             full one does
+  dates      mutated dates and durations: whole, finite and in range or nil,
+             and a duration reads back from how it is shown
+  redirects  random queues, up next lists and episode state through random
+             permanent redirects: nothing is left under a moved URL, nothing
+             is listed twice, and episode tables from before still work
   autorefresh mutated feeds and corrupt saved state (seen markers, new-episode
              lists) through a refresh: lists stay within the per-show cap,
              hold only well-formed episodes of subscribed shows, never repeat
@@ -2133,10 +2141,117 @@ function targets.abs_books(r)
     end
 end
 
+--- An RSS item for the guid and redirect targets: a guid from a small pool,
+-- so repeats are common, and an audio URL from another.
+local function pooled_item(r, index)
+    local guid = r.chance(0.15) and "" or ("<guid>" .. r.pick({ "a", "b", "a#x", "c", " a ", "<![CDATA[b]]>" })
+        .. "</guid>")
+    return string.format('<item><title>T%d</title>%s<pubDate>%s</pubDate><enclosure url="%s"/></item>',
+        index, guid, r.pick({ "15 Jan 2026", "", "junk" }),
+        r.pick({ "http://x.example/1.mp3", "2.mp3", "http://x.example/3.mp3?x=1" }))
+end
+
+function targets.guids(r)
+    local items = {}
+    for index = 1, r.int(1, 25) do items[index] = pooled_item(r, index) end
+    local document = "<rss><channel><title>x</title>" .. table.concat(items) .. "</channel></rss>"
+    if r.chance(0.3) then document = mutate(r, document, true) end
+    local function keys(cap)
+        local feed = Parser.parse(document, { base_url = "https://x.example/f", max_episodes = cap })
+        local out = {}
+        for index, episode in ipairs(feed and feed.episodes or {}) do out[index] = episode.guid end
+        return out
+    end
+    local full = keys()
+    local seen = {}
+    for _, guid in ipairs(full) do
+        check(not seen[guid], "a guid repeated: " .. guid)
+        seen[guid] = true
+    end
+    -- A capped parse is a prefix of the full one, keys and all.
+    local cap = r.int(1, math.max(1, #full))
+    for index, guid in ipairs(keys(cap)) do check(full[index] == guid, "a capped parse renamed " .. guid) end
+end
+
+function targets.dates(r)
+    local DateTime = require("feed.datetime")
+    local seeds = { "Tue, 15 Jan 2026 04:47:54 +0000", "Tuesday, 15 Jan 26 04:47 GMT", "2026-01-15T04:47:54.5+05:30",
+        "15 January 2026", "2026-01-15", "1:02:03", "62:03.5", "3723" }
+    local text = mutate(r, r.pick(seeds), true)
+    local epoch = DateTime.parse(text)
+    check(epoch == nil or (finite(epoch) and epoch % 1 == 0), "a date that is not a whole number: " .. tostring(epoch))
+    -- Four-digit years and offsets within a day: inside years 0-9999 give or take one.
+    check(epoch == nil or (epoch > -62200000000 and epoch < 253500000000), "a date out of range: " .. tostring(epoch))
+    local duration = DateTime.parse_duration(text)
+    check(duration == nil or (finite(duration) and duration >= 0 and duration % 1 == 0),
+        "a bad duration: " .. tostring(duration))
+    check(duration == nil or DateTime.format_duration(duration) == nil or duration == 0
+        or DateTime.parse_duration(DateTime.format_duration(duration)) == duration, "a duration did not round-trip")
+end
+
+--- Random queues, up next lists, states and permanent redirects: once a URL
+-- has moved, nothing is left under it, every entry is listed once, and an
+-- episode table from before the moves still finds its state.
+function targets.redirects(r)
+    local library = setmetatable({
+        download_dir = "/fuzz/podcasts",
+        data = { subscriptions = {}, episode_state = {}, episodes_by_feed = {} },
+    }, Library)
+    local urls = { "http://a.example/f", "https://a.example/f", "https://b.example/f", "https://c.example/f" }
+    for _, url in ipairs(urls) do
+        if r.chance(0.7) then library:subscribe(url, { title = url }) end
+    end
+    local stale = {}
+    for index = 1, r.int(0, 20) do
+        local episode = { feed_url = r.pick(urls), guid = r.pick({ "a", "b", "c", "d" }), title = "t" .. index,
+            url = "http://x.example/" .. index .. ".mp3", duration = 600 }
+        local choice = r.int(1, 4)
+        if choice == 1 then Queue.add(library, episode, index)
+        elseif choice == 2 then UpNext.add(library, episode, index)
+        elseif choice == 3 then library:set_position(episode, r.int(1, 500))
+        else library:set_played(episode, r.chance(0.5)) end
+        stale[#stale + 1] = episode
+    end
+    local moved = {}
+    for _ = 1, r.int(1, 4) do
+        local from, to = r.pick(urls), r.pick(urls)
+        if library:find(from) and from ~= to then
+            library:rename_feed(from, to)
+            moved[from] = true
+            moved[to] = nil
+        end
+    end
+    for _, list in ipairs({ Queue.entries(library), UpNext.entries(library) }) do
+        local keys = {}
+        for _, entry in ipairs(list) do
+            check(not moved[entry.feed_url], "an entry left under a moved URL")
+            local key = entry.feed_url .. "\0" .. entry.guid
+            check(not keys[key], "an entry listed twice")
+            keys[key] = true
+        end
+    end
+    for url in pairs(moved) do
+        check(library.data.episodes_by_feed[url] == nil, "state left under a moved URL")
+        check(library:current_feed_url(url) ~= url, "a moved URL does not follow its move")
+    end
+    for _, episode in ipairs(stale) do
+        -- Reading through a stale table neither raises nor makes state under
+        -- a moved URL.
+        library:position(episode)
+        library:is_played(episode)
+        local current = library:current_feed_url(episode.feed_url)
+        check(not moved[current], "current_feed_url ends at a moved URL")
+    end
+    for url in pairs(moved) do
+        check(library.data.episodes_by_feed[url] == nil, "reading made state under a moved URL")
+    end
+end
+
 Fuzz.targets = targets
 
 local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
-    "upnext", "scrub", "speed", "sleep", "search", "abs", "abs_progress", "abs_books" }
+    "upnext", "scrub", "speed", "sleep", "search", "abs", "abs_progress", "abs_books", "guids", "dates",
+    "redirects" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

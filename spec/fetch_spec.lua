@@ -299,3 +299,111 @@ describe("Fetch (luasocket) download size cap", function()
         end)
     end)
 end)
+
+describe("Fetch (luasocket) download edge cases", function()
+    --- Fake luasocket answering every request with `code`, `headers` and
+    -- `chunks`; records the request headers.
+    local function with_server(response, body)
+        local seen = {}
+        local fakes = {
+            ["socketutil"] = { set_timeout = function() end, reset_timeout = function() end },
+            ["ltn12"] = { sink = { table = function(t)
+                return function(chunk) if chunk then t[#t + 1] = chunk end return 1 end
+            end } },
+            ["socket.http"] = { request = function(params)
+                seen[#seen + 1] = params.headers
+                for _, chunk in ipairs(response.chunks or {}) do
+                    local ok, err = params.sink(chunk)
+                    if not ok then return nil, err end
+                end
+                if response.fail then return nil, response.fail end
+                params.sink(nil)
+                return 1, response.code or 200, response.headers or {}
+            end },
+        }
+        local saved = {}
+        for name, fake in pairs(fakes) do
+            saved[name] = package.loaded[name]
+            package.loaded[name] = fake
+        end
+        local ok, err = pcall(body, Fetch.new("koreader", { user_agent = "spec" }), seen)
+        for name in pairs(fakes) do package.loaded[name] = saved[name] end
+        if not ok then error(err, 0) end
+    end
+
+    local path = os.tmpname() .. "-edge.mp3"
+    local function put(text)
+        local handle = assert(io.open(path, "wb"))
+        handle:write(text)
+        handle:close()
+    end
+    local function contents()
+        local handle = io.open(path, "rb")
+        if not handle then return nil end
+        local text = handle:read("*a")
+        handle:close()
+        return text
+    end
+
+    it("counts a 416 to a resume of the whole file as the download done", function()
+        put("0123456789")
+        with_server({ code = 416, headers = { ["content-range"] = "bytes */10" }, chunks = { "<html>416</html>" } },
+            function(fetch, seen)
+                local size, err = fetch:download("http://x.org/a.mp3", path)
+                assert_.nil_(err, "a complete file failed every attempt")
+                assert_.equal(10, size)
+                assert_.equal("bytes=10-", seen[1]["Range"])
+                assert_.equal("0123456789", contents(), "the error page was left in the file")
+            end)
+        os.remove(path)
+    end)
+
+    it("starts over after a 416 that says the file is another length", function()
+        put("0123456789")
+        with_server({ code = 416, headers = { ["content-range"] = "bytes */4" } }, function(fetch)
+            local size, err = fetch:download("http://x.org/a.mp3", path)
+            assert_.truthy(err)
+            assert_.equal(0, size)
+            assert_.nil_(contents())
+        end)
+    end)
+
+    it("reports an empty 200 as a failure, as the curl transport does", function()
+        os.remove(path)
+        with_server({ code = 200, chunks = {} }, function(fetch)
+            local size, err = fetch:download("http://x.org/a.mp3", path)
+            assert_.equal("server returned an empty file", err)
+            assert_.equal(0, size)
+        end)
+    end)
+
+    it("reports a full disk, rather than a complete download", function()
+        local full = io.open("/dev/full", "wb")
+        if not full then return end  -- not Linux
+        full:close()
+        with_server({ code = 200, chunks = { string.rep("x", 100000) } }, function(fetch)
+            local _, err = fetch:download("http://x.org/a.mp3", "/dev/full")
+            assert_.truthy(err, "a write that failed was reported as a finished download")
+            assert_.contains(err, "cannot write the file")
+        end)
+    end)
+
+    it("refuses a feed past MAX_FEED_BYTES without holding it all", function()
+        local saved = Fetch.MAX_FEED_BYTES
+        Fetch.MAX_FEED_BYTES = 1000
+        local ok, err = pcall(with_server, { code = 200, chunks = { string.rep("<", 600), string.rep("<", 600),
+            string.rep("<", 600) } }, function(fetch)
+            local body, get_err = fetch:get("http://x.org/feed")
+            assert_.nil_(body)
+            assert_.equal("feed too large", get_err)
+        end)
+        Fetch.MAX_FEED_BYTES = saved
+        assert_.truthy(ok, err)
+    end)
+
+    it("takes a feed within it", function()
+        with_server({ code = 200, chunks = { "<rss>", "</rss>" } }, function(fetch)
+            assert_.equal("<rss></rss>", (fetch:get("http://x.org/feed")))
+        end)
+    end)
+end)

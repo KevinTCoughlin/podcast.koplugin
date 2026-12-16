@@ -347,6 +347,53 @@
   asks for it. Download file names gain a short per-feed prefix.
 
 ### Fixed
+- A feed that repeats a guid (a rerun, a copied item) no longer has two
+  episodes sharing one played mark, resume point, queue entry and download
+  file, where the second played the first's audio. Each repeat gets its own
+  guid as podr-service#734 and podr#232 name them: `guid#` and the first 12
+  hex digits of the SHA-256 of its audio URL, plus `-2`, `-3` for identical
+  copies. The first keeps its guid, so no saved state moves, and a repeat's
+  name depends only on the items before it, so new episodes never change it.
+  `feed/sha256.lua`, checked against `sha256sum`.
+- A permanent redirect now takes the download queue and up next along: their
+  entries kept the old URL, so a queued download was recorded where the
+  episode list no longer looked, and up next lost its marks. Episode tables
+  made before the move (the episode playing, a download running) follow it
+  for the session (`Library:current_feed_url`), rather than recreating state
+  under the old URL. When both URLs had state for an episode, played now
+  beats unplayed and the later place wins, where the new URL's used to win
+  outright, and a download only the old URL recorded is kept.
+- A library file that does not load (cut short, empty after a power cut,
+  broken by hand) is set aside as `podcast.lua.corrupt`, and the copy the
+  last save kept (`podcast.lua.old`) is read instead. It used to read as an
+  empty library, which the next save wrote over the real one. Values of the
+  wrong type (a subscription list that is a string) no longer raise on every
+  open, and the file runs with nothing to call.
+- Two processes saving one file at once (two subprocesses writing the feed
+  cache) shared a temporary file: one's rename failed, and the feed cache
+  then deleted that feed's body. Each process now writes its own.
+- Resuming a download whose file was already complete got a 416 from the
+  server, which KOReader's transport reported as a failure on every attempt
+  until the queue gave up. It is the download done, as curl reads it, unless
+  the server's length disagrees, when the file starts over. A full disk is
+  now an error ("cannot write the file: ...") rather than a complete
+  download with its end missing, and an empty 200 is an error as it is
+  through curl.
+- Bounded feeds: `Fetch:get` stops at 32 MB (`Fetch.MAX_FEED_BYTES`) and a
+  parse at 10,000 episodes (`Parser.MAX_EPISODES`). 32 MB of bare `<item>`s
+  took a gigabyte of Lua tables to parse.
+- Feeds in Latin-1 or Windows-1252 are converted to UTF-8 (one that declares
+  Latin-1 but is valid UTF-8 is left alone), and UTF-16 ones are read from
+  their byte order mark; they used to give broken titles or no feed at all.
+  A character reference to a surrogate (`&#xD800;`) now gives U+FFFD, not
+  invalid UTF-8.
+- Dates: a weekday spelt out ("Tuesday,") or without its comma, and RFC 822's
+  two-digit years, parse; a time like 25:99:99 and an offset past +14:00 no
+  longer shift an episode by hours or days; an ISO fraction written with a
+  comma keeps the offset after it.
+- New fuzz targets `guids`, `dates` and `redirects`, and seeded properties:
+  repeat guids stay unique and stable as episodes are added, capped or not,
+  and dates in every spelling round-trip.
 - Now playing no longer shows "Playback stopped: " with nothing after it when
   an episode ends: mpv reports the end of a file as an error with no message,
   which now closes the screen quietly.

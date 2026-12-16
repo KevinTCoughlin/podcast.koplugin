@@ -91,6 +91,77 @@ function Xml.valid_utf8(text)
     return table.concat(out)
 end
 
+--- Whether `text` is well-formed UTF-8, by the rules of valid_utf8, without
+-- building a copy: a whole feed is checked with this, and valid_utf8 makes a
+-- table entry per character.
+function Xml.is_utf8(text)
+    local position = text:find("[\128-\255]")
+    while position do
+        local byte = text:byte(position)
+        local width
+        if byte >= 0xC2 and byte <= 0xDF then width = 2
+        elseif byte >= 0xE0 and byte <= 0xEF then width = 3
+        elseif byte >= 0xF0 and byte <= 0xF4 then width = 4
+        else return false end
+        if position + width - 1 > #text then return false end
+        for offset = 1, width - 1 do
+            local continuation = text:byte(position + offset)
+            if continuation < 0x80 or continuation > 0xBF then return false end
+        end
+        local second = text:byte(position + 1)
+        if (byte == 0xE0 and second < 0xA0) or (byte == 0xED and second > 0x9F)
+            or (byte == 0xF0 and second < 0x90) or (byte == 0xF4 and second > 0x8F) then
+            return false
+        end
+        position = text:find("[\128-\255]", position + width)
+    end
+    return true
+end
+
+--- Windows-1252's 0x80-0x9F, where it differs from Latin-1; the five bytes
+-- it leaves undefined read as Latin-1 does.
+local CP1252 = {
+    [0x80] = 0x20AC, [0x82] = 0x201A, [0x83] = 0x0192, [0x84] = 0x201E, [0x85] = 0x2026,
+    [0x86] = 0x2020, [0x87] = 0x2021, [0x88] = 0x02C6, [0x89] = 0x2030, [0x8A] = 0x0160,
+    [0x8B] = 0x2039, [0x8C] = 0x0152, [0x8E] = 0x017D, [0x91] = 0x2018, [0x92] = 0x2019,
+    [0x93] = 0x201C, [0x94] = 0x201D, [0x95] = 0x2022, [0x96] = 0x2013, [0x97] = 0x2014,
+    [0x98] = 0x02DC, [0x99] = 0x2122, [0x9A] = 0x0161, [0x9B] = 0x203A, [0x9C] = 0x0153,
+    [0x9E] = 0x017E, [0x9F] = 0x0178,
+}
+local CP1252_CHARS = {}
+for byte = 0x80, 0xFF do CP1252_CHARS[string.char(byte)] = utf8_encode(CP1252[byte] or byte) end
+
+--- Windows-1252 (and so Latin-1, which it extends) to UTF-8.
+function Xml.from_cp1252(bytes)
+    return (bytes:gsub("[\128-\255]", CP1252_CHARS))
+end
+
+local SINGLE_BYTE = {
+    ["iso-8859-1"] = true, ["iso8859-1"] = true, ["iso_8859-1"] = true, ["latin1"] = true,
+    ["latin-1"] = true, ["l1"] = true, ["windows-1252"] = true, ["cp1252"] = true,
+    ["x-cp1252"] = true,
+}
+
+--- A feed as UTF-8, which is what every consumer of the parser assumes.
+-- A UTF-16 document (it has a byte order mark) is converted, and so is one
+-- whose XML declaration names Latin-1 or Windows-1252, read as Windows-1252
+-- as browsers do -- unless it is already valid UTF-8, since feeds that
+-- declare Latin-1 and are really UTF-8 are commoner than the real thing, and
+-- converting those would garble every accent. A UTF-8 byte order mark goes.
+function Xml.to_utf8(document)
+    local two = document:sub(1, 2)
+    if two == "\255\254" or two == "\254\255" then
+        return require("feed.opml").from_utf16(document:sub(3), two == "\255\254")
+    end
+    if document:sub(1, 3) == "\239\187\191" then return document:sub(4) end
+    local declaration = document:match("^%s*<%?xml[^>]*%?>")
+    local encoding = declaration and declaration:lower():match("encoding%s*=%s*[\"']%s*([^\"'%s]+)")
+    if encoding and SINGLE_BYTE[encoding] and not Xml.is_utf8(document) then
+        return Xml.from_cp1252(document)
+    end
+    return document
+end
+
 --- Expands character and named entity references.
 -- An unrecognised reference is left as written rather than dropped: a bare `&`
 -- in a title is common, and turning "AT&T" into "ATT" is worse than leaving it.
@@ -108,7 +179,12 @@ function Xml.decode_entities(text)
                 local decimal = reference:match("^#(%d+)$")
                 code = decimal and tonumber(decimal)
             end
-            if code and code > 0 and code < 0x110000 then return utf8_encode(code) end
+            if code and code > 0 and code < 0x110000 then
+                -- A surrogate is not a character, and encoded on its own it is
+                -- not UTF-8 either: the renderer was handed broken bytes.
+                if code >= 0xD800 and code <= 0xDFFF then code = 0xFFFD end
+                return utf8_encode(code)
+            end
             return nil
         end
         return NAMED_ENTITIES[reference:lower()]
