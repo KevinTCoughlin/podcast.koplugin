@@ -53,6 +53,19 @@ local function step_when(name, ready, body, timeout)
     UIManager:scheduleIn(0.25, poll)
 end
 
+--- Drops `url` from the shared feed cache and leaves every other entry alone.
+-- Steps share that cache with background work still to run: the auto-refresh
+-- subprocess reads a copy primed for it seconds later, after the synchronous
+-- steps below have finished, so no step may empty the whole cache.
+local function forget_cached(url)
+    local cache = require("net.feedcache").new{}
+    local keep = {}
+    for cached in pairs(cache.feeds) do
+        if cached ~= url then keep[#keep + 1] = cached end
+    end
+    cache:prune(keep)
+end
+
 UIManager:scheduleIn(1, function()
     local DateTime, Episodes, Fetch, Library, NowPlaying, Parser, Subscriptions
     local NullBackend, Player
@@ -487,7 +500,8 @@ UIManager:scheduleIn(1, function()
         return auto_library and auto_library:new_count(AUTO_URL) > 0
     end, function()
         assert(auto_library:new_count(AUTO_URL) == 2,
-            "expected 2 new episodes, got " .. auto_library:new_count(AUTO_URL))
+            "expected 2 new episodes, got " .. auto_library:new_count(AUTO_URL) ..
+            (auto_library:auto_refresh().last_run and "" or " (the refresh reached no feed)"))
         local reloaded = Library.new{ path = auto_library.path }
         assert(reloaded:new_count(AUTO_URL) == 2, "the refresh was not saved")
         assert(reloaded:auto_refresh().last_run, "last_run was not recorded")
@@ -526,7 +540,7 @@ UIManager:scheduleIn(1, function()
         UIManager.show = real_show
         view:_close_menu()
         assert(ok, err)
-        require("net.feedcache").new{}:prune({})
+        forget_cached(AUTO_URL)
     end, 30)
 
     step("offline, Download queues the episode for the next connection", function()
@@ -1866,7 +1880,9 @@ UIManager:scheduleIn(1, function()
         local second, err2, _, info = FeedCache.new{}:get(fetch, url, { timeout = 45 })
         assert(second == first, "second fetch did not return the cached body: " .. tostring(err2))
         logger.warn("SMOKE   feed cache: " .. tostring(info.from_cache or "refetched"))
-        cache:prune({})
+        -- Only this feed: emptying the cache here deleted the copy primed for
+        -- the auto-refresh subprocess, which only runs once these steps end.
+        forget_cached(url)
     end, true)
 
     step("an http -> https permanent redirect through luasocket", function()
