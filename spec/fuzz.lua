@@ -111,6 +111,7 @@ local SleepTimer = require("sleeptimer")
 local Speed = require("speed")
 local Player = require("koaudio.player")
 local Transcript = require("feed.transcript")
+local UpNext = require("upnext")
 local Xml = require("feed.xml")
 
 local bit = require("bit")
@@ -1046,6 +1047,139 @@ function targets.queue(r)
         end
         check((other.chapters and other.chapters.url) == (entry.chapters and entry.chapters.url),
             "a reload changed the chapters")
+    end
+end
+
+local function check_up_next(entries)
+    check(#entries <= UpNext.MAX_ENTRIES, "up next over its cap")
+    local keys = {}
+    for _, entry in ipairs(entries) do
+        check(type(entry.guid) == "string" and type(entry.feed_url) == "string", "an entry without its key")
+        local key = entry.feed_url .. "\0" .. entry.guid
+        check(not keys[key], "up next twice: " .. entry.guid)
+        keys[key] = true
+        check(entry.url:match("^https?://[^/%s]") and not entry.url:find("[%c ]"), "bad URL " .. entry.url)
+        check(type(entry.title) == "string" and #entry.title <= 300 and not entry.title:find("%c"), "bad title")
+        check(Xml.valid_utf8(entry.title) == entry.title, "invalid UTF-8 in a title")
+        check(finite(entry.added_at) and entry.added_at ~= nil, "added_at not finite")
+        check(finite(entry.duration) and finite(entry.size), "a length or size not finite")
+    end
+end
+
+local function up_next_keys(entries)
+    local out = {}
+    for index, entry in ipairs(entries) do out[index] = entry.feed_url .. "\0" .. entry.guid end
+    return table.concat(out, "\1")
+end
+
+function targets.upnext(r)
+    local library = setmetatable({
+        download_dir = "/fuzz/podcasts",
+        data = { subscriptions = {}, episode_state = {}, episodes_by_feed = {} },
+    }, Library)
+    local raw = {}
+    for index = 1, r.int(0, 60) do raw[index] = odd_entry(r) end
+    if r.chance(0.05) then raw = r.pick(ODD_VALUES) end
+    if r.chance(0.3) then
+        -- Through the file: serialized, mutated as text, loaded back.
+        local text = "return " .. Library.serialize({ up_next = raw })
+        local data = load_text(mutate(r, text, true))
+        raw = data and data.up_next
+    end
+    library.data.up_next = raw
+    local entries = UpNext.entries(library)
+    check_up_next(entries)
+    -- Checking what is already checked changes nothing.
+    check(up_next_keys(UpNext.normalize(entries)) == up_next_keys(entries), "normalize is not idempotent")
+
+    for _ = 1, r.int(0, 30) do
+        entries = UpNext.entries(library)
+        local count = #entries
+        local choice = r.int(1, 7)
+        if choice == 1 then
+            local added = UpNext.add(library, odd_entry(r), r.int(0, 1800000000))
+            check(not added or UpNext.count(library) == count + 1, "add did not add one")
+        elseif choice == 2 then
+            local item = odd_entry(r)
+            local ok = UpNext.play_next(library, item)
+            if ok then
+                local first = UpNext.entries(library)[1]
+                check(first.feed_url == item.feed_url and first.guid == item.guid, "play next is not first")
+            end
+        elseif choice == 3 and count > 0 then
+            local from, to = r.int(1, count), r.int(-2, count + 3)
+            local moving = entries[from].feed_url .. "\0" .. entries[from].guid
+            local landed = UpNext.move(library, from, to)
+            local after = UpNext.entries(library)
+            check(#after == count, "move changed the length")
+            check(after[landed].feed_url .. "\0" .. after[landed].guid == moving, "move lost the entry")
+        elseif choice == 4 and count > 0 then
+            local index = r.int(1, count)
+            local gone = entries[index]
+            UpNext.remove(library, index)
+            check(UpNext.count(library) == count - 1, "remove did not remove one")
+            check(not UpNext.contains(library, gone), "removed but still there")
+        elseif choice == 5 and count > 0 then
+            UpNext.remove_episode(library, entries[r.int(1, count)])
+            check(UpNext.count(library) == count - 1, "remove_episode did not remove one")
+        elseif choice == 6 then
+            local wanted = {}
+            for _, entry in ipairs(entries) do wanted[entry] = r.chance(0.3) end
+            local found, index = UpNext.first_playable(library, function(entry) return wanted[entry] end)
+            check(found == nil or (wanted[found] and entries[index] == found), "first_playable gave one it refused")
+            for before = 1, (index or count + 1) - 1 do
+                check(not wanted[entries[before]], "first_playable skipped a playable entry")
+            end
+            check(UpNext.count(library) == count, "first_playable changed the list")
+        elseif r.chance(0.2) then
+            UpNext.clear(library)
+            check(library.data.up_next == nil, "clear left a list")
+        end
+        check_up_next(UpNext.entries(library))
+    end
+
+    -- Saved and read back, the list is the same.
+    entries = UpNext.entries(library)
+    local data = load_text("return " .. Library.serialize(library.data))
+    check(data ~= nil, "the library file does not load")
+    local again = UpNext.normalize(data.up_next)
+    check(up_next_keys(again) == up_next_keys(entries), "a reload changed up next")
+    for index, entry in ipairs(entries) do
+        check(again[index].url == entry.url and again[index].title == entry.title, "a reload changed an entry")
+    end
+
+    -- Whether playback ran to its end: never for a stop by hand, an error
+    -- with a message or an unknown length, and only near the end.
+    local numbers = { 0, -1, 0 / 0, math.huge, -math.huge, "12", "x", nil, true, 1e12 }
+    local function odd_number(low, high)
+        if r.chance(0.2) then return numbers[r.int(1, #numbers)] end
+        return low + r.next() * (high - low)
+    end
+    for _ = 1, 20 do
+        local state = r.pick({ "stopped", "error", "playing", "paused", "opening", "buffering", "?" })
+        local status = r.chance(0.1) and r.pick(ODD_VALUES) or {
+            error = r.chance(0.5) and r.pick({ "", "HTTP 404", "the audio ended early", 3 }) or nil,
+            elapsed = r.chance(0.5) and odd_number(0, 4000) or nil,
+        }
+        local item = r.chance(0.8) and { url = "https://x.example/1.mp3" } or nil
+        local duration, last = odd_number(0, 3600), odd_number(0, 4000)
+        local ended = UpNext.ran_to_end(state, status, item, last, duration)
+        check(type(ended) == "boolean", "ran_to_end gave a " .. type(ended))
+        if ended then
+            check(item ~= nil, "a stop by hand counted as the end")
+            check(state == "stopped" or state == "error", "a state that plays counted as the end")
+            local message = type(status) == "table" and status.error or nil
+            check(state ~= "error" or message == nil or message == "", "an error counted as the end")
+            local length = tonumber(duration)
+            check(length and length == length and length > 0 and length < math.huge, "no length, yet ended")
+            local function seen_value(value)
+                value = tonumber(value)
+                if not value or value ~= value then return -1 end
+                return value
+            end
+            local seen = math.max(seen_value(type(status) == "table" and status.elapsed or nil), seen_value(last))
+            check(seen >= length - UpNext.END_TOLERANCE, "ended more than a minute before the end")
+        end
     end
 end
 
@@ -2002,7 +2136,7 @@ end
 Fuzz.targets = targets
 
 local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
-    "scrub", "speed", "sleep", "search", "abs", "abs_progress", "abs_books" }
+    "upnext", "scrub", "speed", "sleep", "search", "abs", "abs_progress", "abs_books" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

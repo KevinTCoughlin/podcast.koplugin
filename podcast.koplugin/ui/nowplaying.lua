@@ -20,6 +20,11 @@ Under the position sits the scrubber (ui/scrubber.lua): tap the bar to jump
 there, hold it to type a time. Like the chapter buttons, it is only there when
 the backend can seek and the episode's length is known.
 
+With anything in up next (upnext.lua), the status names the episode that
+plays next, and an "Up next »" row skips to it, keeping this one's place.
+When the episode ends on its own this screen closes quietly, and the owner
+opens it again for the next one.
+
 The sleep timer button sits between Volume − and +. The timer itself lives in
 the long-lived owner (listening.lua, passed in as `sleep`), so it runs on with
 this screen closed and the book open; without an owner there is no button.
@@ -60,6 +65,8 @@ function NowPlaying.new(opts)
         on_close = opts.on_close,
         -- The sleep timer's owner (listening.lua), or nil for no timer.
         sleep = opts.sleep,
+        -- Up next's owner (listening.lua), or nil for none.
+        up_next = opts.up_next,
         dialog = nil,
         last_text = nil,
         -- Media seconds at the last write (see Speed.save_due). Starts at the
@@ -96,10 +103,32 @@ function NowPlaying:_status_text()
         if sleep then lines[#lines + 1] = _("Sleep timer: ") .. sleep end
         local chapter = self:_chapter_text(elapsed)
         if chapter then lines[#lines + 1] = chapter end
+        local next_text = self:_up_next_text()
+        if next_text then lines[#lines + 1] = next_text end
         local cue = self:_cue_text(elapsed)
         if cue then lines[#lines + 1] = "\n" .. cue end
     end
     return table.concat(lines, "\n")
+end
+
+--- How many bytes of the next episode's title the status shows.
+local NEXT_TITLE_BYTES = 80
+
+--- "Up next: <title>", and how many follow it; nil with nothing up next.
+function NowPlaying:_up_next_text()
+    local owner = self.up_next
+    local count = owner and owner:up_next_count() or 0
+    if count == 0 then return nil end
+    local first = owner:up_next_first()
+    local title = first and first.title or "?"
+    if #title > NEXT_TITLE_BYTES then
+        local cut = NEXT_TITLE_BYTES
+        -- Not inside a UTF-8 character.
+        while cut > 1 and (title:byte(cut + 1) or 0) >= 0x80 and title:byte(cut + 1) < 0xC0 do cut = cut - 1 end
+        title = title:sub(1, cut) .. "…"
+    end
+    if count == 1 then return _("Up next: ") .. title end
+    return string.format(_("Up next: %s (+%d)"), title, count - 1)
 end
 
 --- "1.5× · 14:26 left" when playing faster or slower than 1×: the time left
@@ -617,6 +646,16 @@ function NowPlaying:_transport_buttons()
     end
     local speed_row = self:_speed_buttons()
     if speed_row then table.insert(rows, 3, speed_row) end
+    if self.up_next and self.up_next:up_next_count() > 0 then
+        table.insert(rows, #rows, {
+            {
+                text = _("Up next »"),
+                -- The owner keeps this one's place and opens the screen
+                -- again for the next.
+                callback = function() self.up_next:skip_to_next() end,
+            },
+        })
+    end
     return rows
 end
 
@@ -673,10 +712,17 @@ function NowPlaying:_schedule_poll()
             self:_save_position()
         end
 
-        if state == "error" then
+        -- mpv reports the end of a file as an error with no message: that is
+        -- the episode ending, not something to tell the user about.
+        local message = self.player.status.error
+        if state == "error" and message ~= nil and message ~= "" then
             UIManager:show(InfoMessage:new{
-                text = _("Playback stopped: ") .. tostring(self.player.status.error or "?"),
+                text = _("Playback stopped: ") .. tostring(message),
             })
+            self:close()
+            return
+        end
+        if state == "error" then
             self:close()
             return
         end

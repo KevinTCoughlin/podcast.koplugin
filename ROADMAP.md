@@ -53,6 +53,13 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
       count; fades the last minute only where the backend has live volume;
       saves the position and stops; cancelled by any stop. Lives in the
       process-wide `listening.lua`, so it fires with a book open
+- [x] Up next. "Play next" and "Add to up next" on any episode; when the
+      one playing runs to its end it is marked played and the first one
+      that can play starts from its place (offline, the first downloaded
+      one). Quietly behind the book with now playing closed; never on a
+      stop or an end-of-chapter/episode sleep timer. Now playing names the
+      next and skips to it; a list to play, reorder, remove or clear. Kept
+      in the library file, checked entry by entry, at most 50
 - [x] Retention: auto-delete played episodes, cap per-show storage. Off by
       default; keep the latest N per show, delete played after D days; never
       the playing episode, partly played only as the oldest past the cap, and

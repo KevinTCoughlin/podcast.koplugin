@@ -639,6 +639,117 @@ UIManager:scheduleIn(1, function()
         assert(view.menu == nil, "the list stayed open with nothing in it")
     end)
 
+    step("up next: episode actions, the list, and the next episode starting at the end", function()
+        local T = require("gettext")
+        local UpNext = require("upnext")
+        local Listening = require("listening")
+        local Podcasts = require("main")
+        local function press(dialog, text)
+            for _, row in ipairs(dialog.buttons) do
+                for _, candidate in ipairs(row) do
+                    if candidate.text == T(text) then return candidate.callback() end
+                end
+            end
+            error("no " .. text .. " button")
+        end
+        local function make(number)
+            return { guid = "smoke-next-" .. number, feed_url = FEED_URL, title = "Next " .. number,
+                url = "http://example.org/next" .. number .. ".mp3", duration = 30 }
+        end
+        UpNext.clear(library)
+
+        -- The episode actions, in a real ButtonDialog over a real Menu.
+        local feed = { channel = { title = "Smoke Show" }, episodes = { make(1), make(2) } }
+        local episodes = Episodes.new{
+            library = library,
+            subscription = { url = FEED_URL, title = "Smoke Show" },
+            get_player = function() return player end,
+            user_agent = "podcast.koplugin-smoke/0.1",
+        }
+        episodes:_show_list(feed)
+        press(episodes:_show_actions(feed.episodes[1], feed), "Add to up next")
+        press(episodes:_show_actions(feed.episodes[2], feed), "Play next")
+        assert(UpNext.entries(library)[1].guid == "smoke-next-2", "Play next did not go first")
+        local row = episodes.menu.item_table[1].help_text
+        assert(row:find("up next 2", 1, true), "the row does not say it is up next: " .. row)
+        local dialog = episodes:_show_actions(feed.episodes[1], feed)
+        local seen = false
+        for _, buttons in ipairs(dialog.buttons) do
+            for _, candidate in ipairs(buttons) do
+                if candidate.text == T("Remove from up next") then seen = true end
+            end
+        end
+        assert(seen, "no Remove from up next once it is there")
+        UIManager:close(dialog)
+        episodes:_close_menu()
+
+        -- The list, from the menu.
+        local plugin = Podcasts:new{ ui = { menu = { registerToMainMenu = function() end } } }
+        plugin.library = library
+        local menu_items = {}
+        plugin:addToMainMenu(menu_items)
+        local menu_entry
+        for _, sub in ipairs(menu_items.podcasts.sub_item_table) do
+            if sub.text_func and sub.text_func() == string.format(T("Up next (%d)"), 2) then menu_entry = sub end
+        end
+        assert(menu_entry, "no Up next (2) in the menu")
+        local view = plugin:_show_up_next()
+        assert(view and view.menu, "no up next list")
+        local rows = view.menu.item_table
+        assert(rows[1].action and rows[2].text == "1. Next 2", "rows: " .. tostring(rows[2].text))
+        press(view:_show_actions(rows[3].entry), "Move to top")
+        assert(UpNext.entries(library)[1].guid == "smoke-next-1", "Move to top did not move it")
+        view:close()
+        assert(UpNext.count(Library.new{}) == 2, "up next was not saved")
+
+        -- The end: an owner of its own, so the switch runs' shared one is
+        -- left alone, on a null backend that ends the way mpv does.
+        local listening = Listening.new{ library = library, is_online = function() return true end }
+        local backend = NullBackend.new{ scripted = {
+            { state = "playing", elapsed = "28", duration = "30" },
+        } }
+        local backend_play = backend.play
+        function backend:play(item, opts)
+            self.scripted = { { state = "playing", elapsed = "1", duration = "30" } }
+            return backend_play(self, item, opts)
+        end
+        listening._new_player = function() return Player.new{ backend_instance = backend } end
+        cleanups[#cleanups + 1] = function() listening:stop() end
+        local current = { guid = "smoke-next-0", feed_url = FEED_URL, title = "Playing",
+            url = "http://example.org/next0.mp3" }
+        local up_player = listening:get_player()
+        assert(up_player:play{ url = current.url, title = current.title, kind = "file" })
+        listening:started(current)
+        backend.scripted = { { state = "playing", elapsed = "28", duration = "30" } }
+        up_player:tick()
+        local text = listening.now_playing:_status_text()
+        assert(text:find("Up next: Next 1", 1, true), "now playing does not name what is next: " .. text)
+        backend.scripted = { { state = "error", error = "" } }
+
+        step_when("up next: the next starts at the end, and now playing follows it", function()
+            return listening.episode and listening.episode.guid == "smoke-next-1"
+        end, function()
+            assert(listening.episode.guid == "smoke-next-1", "the next episode did not start")
+            assert(library:is_played(current), "the episode that ended is not played")
+            assert(UpNext.count(library) == 1, "the one started is still up next")
+            assert(listening.now_playing and listening.now_playing.dialog, "now playing did not reopen")
+            -- With now playing closed, the next one starts behind the book.
+            listening.now_playing:close()
+            backend.scripted = { { state = "playing", elapsed = "29", duration = "30" } }
+            up_player:tick()
+            backend.scripted = { { state = "error", error = "" } }
+            listening:ensure_background()
+            step_when("up next: with now playing closed, the next starts behind a notification", function()
+                return listening.episode and listening.episode.guid == "smoke-next-2"
+            end, function()
+                assert(listening.episode.guid == "smoke-next-2", "the last episode did not start")
+                assert(listening.now_playing == nil, "now playing opened over the page")
+                assert(UpNext.count(library) == 0, "up next is not empty")
+                listening:stop()
+            end, 10)
+        end, 10)
+    end)
+
     local queue_library, server_pid
     local queue_episode
     local QUEUE_AUDIO = string.rep("0123456789", 3000)

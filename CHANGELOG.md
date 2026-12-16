@@ -170,6 +170,31 @@
   background tick comes early when the timer is due. `sleep` fuzz target, and
   emulator steps that use the chooser on the real widgets and let an
   end-of-chapter timer at 1.5× stop playback in the reader.
+- Up next (`upnext.lua`, `ui/upnext.lua`). An episode's actions offer "Play
+  next" and "Add to up next" (or "Remove from up next"), and its row says
+  "up next N". When the episode playing runs to its end it is marked played
+  and taken out, and the first episode up next that can play now starts from
+  its saved place: a download, or a stream with the network up (an
+  Audiobookshelf one with its sign-in); offline, those not downloaded are
+  skipped and stay. With now playing closed it starts behind a small
+  notification, leaving the page alone, and the background tick comes every
+  quarter second in the episode's last moments so the gap is under half a
+  second; with now playing open, now playing opens for it. "The end" is
+  playback that stopped on its own (mpv's end-of-file, or a book's last
+  file) within a minute of a known length (`UpNext.ran_to_end`): a stop by
+  hand, an error with a message, a stream that drops early and the sleep
+  timer never advance, and a sleep timer set to the end of the chapter or
+  episode holds the end in either order; a timer of minutes runs on into the
+  next episode. Now playing shows "Up next: <title> (+N)" and an "Up next »"
+  row that skips to it, keeping this one's place unplayed. Tools → Podcasts →
+  Up next lists them to play now, move or remove, or clear (asking first).
+  At most 50, saved in the library file and checked entry by entry when read
+  back, so a missing, corrupt or hand-edited file reads as an empty or
+  shorter list. Starting an episode any other way takes it out. `upnext`
+  fuzz target (stored lists through mutated library text, random edits,
+  round trips, and the end decision), specs for the list, the file, the end
+  decision and playback across screens on a fake clock, and an emulator step
+  through the real episode actions, list, now playing and notification.
 - Audiobookshelf as a second source of episodes (Tools → Podcasts →
   Audiobookshelf, `abs/`, `ui/abs.lua`, and `kopod abs`). Connect asks for
   the server's address, then a username and password; the password is sent
@@ -284,11 +309,17 @@
 - `Fetch:download` takes `max_bytes`, and stops a transfer that outgrows it.
 - `spec/fuzz.lua`, a seeded fuzz harness for the XML pull parser, the feed
   parser, OPML, transcripts, chapters (JSON and ID3), retention,
-  auto-refresh, the saved download queue, the scrubber, playback speed, the
+  auto-refresh, the saved download queue, up next, the scrubber, playback speed, the
   sleep timer and directory search (`just fuzz`, or
   `luajit tools/fuzz.lua`); a short slice runs with the tests.
 
 ### Changed
+- Starting an episode (download or stream, the show's speed, the resume
+  seek) moved from the episode list into `playback.lua`, so up next starts
+  one exactly as a tap does. The resume seek is dropped if another episode
+  has replaced it before the file opened.
+- An episode that plays to its end is marked played whatever its feed says
+  its length is; before, one with no length in its feed never was.
 - Now playing saves the position every 15 seconds of the episode played
   rather than every 15 ticks of the clock, so a faster speed saves no less
   of the episode, a paused episode no longer rewrites the library every 15
@@ -316,6 +347,11 @@
   asks for it. Download file names gain a short per-feed prefix.
 
 ### Fixed
+- Now playing no longer shows "Playback stopped: " with nothing after it when
+  an episode ends: mpv reports the end of a file as an error with no message,
+  which now closes the screen quietly.
+- The background tick no longer writes the position of an episode that has
+  ended over its played mark.
 - koaudio's `Util.runtime_dir` put the player's status, command and log
   files in the working directory whenever `SHOUTKIT_RUNTIME_DIR` was unset
   (an `ipairs` over a list starting with nil stops at once), rather than in

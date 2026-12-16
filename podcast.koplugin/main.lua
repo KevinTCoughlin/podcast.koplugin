@@ -34,6 +34,8 @@ local QueueView = require("ui/queue")
 local Retention = require("retention")
 local Speed = require("speed")
 local Subscriptions = require("ui/subscriptions")
+local UpNext = require("upnext")
+local UpNextView = require("ui/upnext")
 
 local USER_AGENT =
     "podcast.koplugin/0.1.0 (+https://github.com/KevinTCoughlin/podcast.koplugin)"
@@ -72,6 +74,8 @@ function Podcasts:init()
         local sync = self.abs_sync
         listening.on_sync = function(reason) sync:flush(reason) end
     end
+    -- An Audiobookshelf episode in up next streams with this sign-in.
+    listening.source = listening.source or self.abs
     -- Anything left from last time goes once KOReader has settled, if
     -- online; otherwise at the next connection.
     if not shared.abs_flush_scheduled then
@@ -450,6 +454,17 @@ function Podcasts:_default_speed_dialog(touchmenu)
     return widget
 end
 
+--- The up next list (ui/upnext.lua).
+function Podcasts:_show_up_next()
+    local listening = self.listening
+    local view = UpNextView.new{
+        library = self.library,
+        play = function(entry) listening:play_entry(entry) end,
+    }
+    if not view:show() then return nil end
+    return view
+end
+
 function Podcasts:_show_now_playing()
     self:_get_player()
     return self.listening:show_now_playing()
@@ -464,6 +479,14 @@ function Podcasts:addToMainMenu(menu_items)
                 text = _("Now playing"),
                 enabled_func = function() return self.listening:is_active() end,
                 callback = function() self:_show_now_playing() end,
+            },
+            {
+                text_func = function()
+                    local count = UpNext.count(self.library)
+                    if count == 0 then return _("Up next") end
+                    return string.format(_("Up next (%d)"), count)
+                end,
+                callback = function() self:_show_up_next() end,
             },
             {
                 text = _("Podcasts"),
