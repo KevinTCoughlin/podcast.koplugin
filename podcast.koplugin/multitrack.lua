@@ -25,6 +25,11 @@ END_TOLERANCE of the track's end; earlier, the track was cut short (a
 dropped stream), which is reported as an error rather than skipped past, so
 the place is kept.
 
+The backend only says a track ended when it is asked, and the host asks on
+its own timer (every few seconds with now playing closed). `next_wake()`
+says how soon the track playing can end, so the host can ask then rather
+than leave a gap of up to a tick between files.
+
 Seeking before a backend has opened a file is lost (mpv drops it), so a
 seek into a newly opened track waits until it reports `playing`. Until the
 backend has got there, `elapsed` says the target, not the start of the
@@ -52,6 +57,10 @@ MultiTrack.END_TOLERANCE = 45
 --- How many polls a seek may take to show up before the backend's own
 -- position is believed again.
 MultiTrack.SETTLE_POLLS = 5
+--- How far, in media seconds, a track may run past the length the server
+-- gave before `next_wake` stops asking for quick polls: past that the length
+-- was wrong, and the host's usual timer finds the end.
+MultiTrack.END_LATE = 10
 
 --- Wraps `inner`, a koaudio backend. Returns the wrapper.
 function MultiTrack.wrap(inner)
@@ -100,6 +109,7 @@ function MultiTrack:_open(index, offset)
     -- Within a second of the start, the start will do.
     book.pending = offset >= 1 and offset or nil
     book.settle = nil
+    book.playing = false
     local ok, err = self.inner:play(item, { volume = self.volume, speed = self.speed })
     if not ok then return false, err end
     return true
@@ -181,10 +191,29 @@ local function copy(status)
     return out
 end
 
+--- Wall seconds until the track playing can end, at the earliest, when a
+-- book is playing (or buffering) and another track follows it; else nil.
+-- 0 means any moment now. The backend's position is whole seconds, written
+-- about once a second, so the end can come up to a media second plus a wall
+-- second sooner than the position says.
+function MultiTrack:next_wake()
+    local book = self.book
+    if not book or not book.playing or book.pending or book.settle or book.index >= #book.tracks then
+        return nil
+    end
+    local left = book.tracks[book.index].duration - (book.last or 0)
+    if left < -MultiTrack.END_LATE then return nil end
+    local speed = tonumber(self.speed) or 1
+    if speed <= 0 then speed = 1 end
+    return math.max(0, (left - 1) / speed - 1)
+end
+
 function MultiTrack:poll()
     local book = self.book
     if not book then return self.inner:poll() end
     local status = self.inner:poll()
+    -- Buffering counts: a stall near the end of a file still ends it.
+    book.playing = status ~= nil and (status.state == "playing" or status.state == "buffering")
     if not status then
         -- Between a track's start and its first report.
         if self.inner.is_running and not self.inner:is_running() then return nil end
