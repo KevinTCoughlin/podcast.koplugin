@@ -40,9 +40,17 @@ local function days_from_civil(year, month, day)
     return era * 146097 + day_of_era - 719468
 end
 
+local DAYS_IN_MONTH = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+
+local function days_in_month(year, month)
+    if month == 2 and year % 4 == 0 and (year % 100 ~= 0 or year % 400 == 0) then return 29 end
+    return DAYS_IN_MONTH[month]
+end
+
 local function to_epoch(year, month, day, hour, minute, second, offset_seconds)
     if not (year and month and day) then return nil end
-    if month < 1 or month > 12 or day < 1 or day > 31 then return nil end
+    -- A real day: "30 Feb" rolled on into March.
+    if month < 1 or month > 12 or day < 1 or day > days_in_month(year, month) then return nil end
     -- "25:99:99" is not a time; taken as one it moved the episode a day on.
     -- 24:00:00 is the end of the day, and 60 a leap second.
     hour, minute, second = hour or 0, minute or 0, second or 0
@@ -119,14 +127,28 @@ end
 local MAX_DURATION = 100 * 365 * 86400
 
 --- Parses an iTunes duration: "3723", "62:03" or "1:02:03" -- all three are
--- legal per Apple's spec and all three occur.
+-- legal per Apple's spec and all three occur. Strictly, as podr reads them:
+-- plain seconds or an [HH:]MM:SS clock whose leading part may run past 59
+-- ("75:00") and whose others are a clock's one or two digits, under 60, with
+-- a fraction only on the last. "1:75:00", "1::2" and ":30" are not lengths.
 function DateTime.parse_duration(text)
     if type(text) ~= "string" then return nil end
     text = text:gsub("%s", "")
     if text == "" then return nil end
 
+    -- Split by hand, keeping empty parts: gmatch("[^:]+") read "1::2" as
+    -- "1:2" and ":30" as "30".
+    local raw, start = {}, 1
+    while true do
+        local colon = text:find(":", start, true)
+        raw[#raw + 1] = text:sub(start, (colon or #text + 1) - 1)
+        if not colon then break end
+        if #raw >= 3 then return nil end
+        start = colon + 1
+    end
+
     local parts = {}
-    for part in text:gmatch("[^:]+") do
+    for index, part in ipairs(raw) do
         -- Digits with an optional fraction, and nothing else: tonumber would
         -- also take "nan", "inf", "1e999" and "0x1F", and a NaN or infinite
         -- duration formats as "-9223372036854775808:...".
@@ -135,6 +157,10 @@ function DateTime.parse_duration(text)
         if part:find("[^%d.]") or not part:find("%d") then return nil end
         local dot = part:find(".", 1, true)
         if dot and part:find(".", dot + 1, true) then return nil end
+        if #raw > 1 then
+            if dot and index < #raw then return nil end
+            if index > 1 and ((dot or #part + 1) - 1 > 2 or tonumber(part) >= 60) then return nil end
+        end
         parts[#parts + 1] = math.floor(tonumber(part))
     end
 

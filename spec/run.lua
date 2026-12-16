@@ -29,6 +29,7 @@ local specs = {
     "chapters_spec",
     "scrub_spec",
     "speed_spec",
+    "sweep_spec",
     "timeline_spec",
     "nowplaying_spec",
     "listening_spec",

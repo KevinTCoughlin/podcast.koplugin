@@ -146,10 +146,14 @@ function Library:load()
     if not data then return false end
     -- Checked as far as every reader relies on: one bad value must not make
     -- the whole library unreadable.
-    local subscriptions = {}
+    -- A show listed twice is one row, the first copy: two rows for one URL
+    -- share their episodes, and an unsubscribe left the other behind.
+    local subscriptions, listed = {}, {}
     if type(data.subscriptions) == "table" then
         for _, subscription in ipairs(data.subscriptions) do
-            if type(subscription) == "table" and type(subscription.url) == "string" then
+            if type(subscription) == "table" and type(subscription.url) == "string"
+                and not listed[subscription.url] then
+                listed[subscription.url] = true
                 subscriptions[#subscriptions + 1] = subscription
             end
         end
@@ -248,17 +252,46 @@ function Library:find(url)
     return nil
 end
 
---- Adds a subscription, or updates the title of an existing one.
--- Returns subscription, was_new.
-function Library:subscribe(url, channel)
+--- The subscription that is the same feed as `url` for the user's purposes:
+-- the same address but for scheme, host case, a default port or a fragment
+-- (Opml.feed_key, which import and search already go by). nil when none is.
+function Library:find_same_feed(url)
     local existing = self:find(url)
+    if existing then return existing end
+    local Opml = require("feed.opml")
+    -- Remembered per URL: an OPML import subscribes to hundreds in a row.
+    local keys = self._feed_keys or {}
+    self._feed_keys = keys
+    local function key_of(address)
+        local key = keys[address]
+        if key == nil then
+            key = Opml.feed_key(address) or false
+            keys[address] = key
+        end
+        return key
+    end
+    local key = key_of(url)
+    if not key then return nil end
+    for _, subscription in ipairs(self.data.subscriptions) do
+        if key_of(subscription.url) == key then return subscription end
+    end
+    return nil
+end
+
+--- Adds a subscription, or updates the title of an existing one: the same
+-- feed spelt differently (see find_same_feed) is the existing one, not a
+-- second row. Returns subscription, was_new.
+function Library:subscribe(url, channel)
+    local existing = self:find_same_feed(url)
     if existing then
         if channel and channel.title then existing.title = channel.title end
         return existing, false
     end
     local subscription = {
         url = url,
-        title = (channel and channel.title) or url,
+        -- Until a refresh names it: the address without what a private
+        -- feed's carries (a token, a password), which the URL keeps.
+        title = (channel and channel.title) or require("feed.url").redact(url),
         author = channel and channel.author,
         image = channel and channel.image,
         added_at = os.time(),
@@ -387,6 +420,9 @@ function Library:rename_feed(old_url, new_url)
 
     local existing = self:find(new_url)
     if existing then
+        -- The speed chosen for the show goes with it, unless the one it
+        -- merges into has its own.
+        if existing.speed == nil then existing.speed = subscription.speed end
         table.remove(self.data.subscriptions, index)
         return existing
     end
@@ -806,7 +842,7 @@ end
 -- saved one is not usable). Kept on the subscription, so it follows a
 -- permanent redirect and goes with an unsubscribe.
 function Library:show_speed(feed_url)
-    local subscription = feed_url and self:find(feed_url)
+    local subscription = feed_url and self:find(self:current_feed_url(feed_url))
     return subscription and Speed.normalize(subscription.speed) or nil
 end
 
@@ -820,7 +856,7 @@ end
 -- default again. Returns false for a feed that is not subscribed, or a rate
 -- that is not usable.
 function Library:set_show_speed(feed_url, rate)
-    local subscription = feed_url and self:find(feed_url)
+    local subscription = feed_url and self:find(self:current_feed_url(feed_url))
     if not subscription then return false end
     if rate == nil then
         subscription.speed = nil

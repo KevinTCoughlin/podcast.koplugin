@@ -15,6 +15,7 @@ rather than a phone. A book of several files that is downloaded plays as one
 ]]
 
 local Fetch = require("net.fetch")
+local Url = require("feed.url")
 
 local Playback = {}
 
@@ -109,6 +110,8 @@ end
 -- `gettext` translates.
 function Playback.message(why, detail, gettext)
     local _ = gettext or function(text) return text end
+    -- A backend's reason can quote the address it could not open.
+    detail = Url.redact_text(tostring(detail))
     if why == "backend" then return _("No audio backend on this device.\n\n") .. tostring(detail) end
     if why == "offline" then return _("Not downloaded, and no connection to stream it.") end
     return _("Could not play this episode.\n\n") .. tostring(detail)

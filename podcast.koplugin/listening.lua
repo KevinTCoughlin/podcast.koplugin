@@ -39,6 +39,14 @@ in the last moments of the episode, as for a book's files, so the next one
 starts within a moment. A stop never advances, and nor does a sleep timer
 set to the end of the chapter or episode, whose end that is.
 
+A player can hang without an error: a host that takes the connection and
+sends nothing leaves the GStreamer backend's fetch waiting for good, and the
+player says "opening" or "buffering" forever. The background tick watches
+for that: STALL_SECONDS of opening or buffering with the position not moving
+stops playback, keeps the place, and says so. A slow link that is still
+getting somewhere, and a pause, are never a stall. Nothing restarts on its
+own.
+
 Audiobookshelf hears about the place (abs/sync.lua) at the moments it matters:
 `on_sync(reason)` is called on a pause, a stop (of any kind, the end of the
 episode included) and when the sleep timer stops playback, after the place
@@ -79,6 +87,10 @@ Listening.TICK_SECONDS = 5
 --- Seconds between ticks while a book's file is about to end, so the next
 -- file opens within a moment of the last one stopping (multitrack.lua).
 Listening.TRACK_END_SECONDS = 0.25
+--- Seconds of opening or buffering, with the position standing still, after
+-- which a player is taken to have hung. Generous: an e-reader's Wi-Fi wakes
+-- slowly, and mpv gives up on a dead host by itself after a minute.
+Listening.STALL_SECONDS = 90
 
 local shared = nil
 
@@ -109,6 +121,10 @@ function Listening.new(opts)
         -- Media seconds at the last background save (see Speed.save_due).
         saved_elapsed = 0,
         sleep = SleepTimer.new{ clock = opts.clock },
+        -- Wall seconds, for the stall check.
+        clock = opts.clock or os.time,
+        -- { since, elapsed, item } while the player opens or buffers.
+        _stall = nil,
         -- function(reason): send the place to Audiobookshelf now (main.lua).
         on_sync = opts.on_sync,
         -- The Audiobookshelf sign-in, for an up next episode that streams
@@ -226,7 +242,7 @@ end
 function Listening:_sync(reason)
     if not self.on_sync then return end
     local ok, err = pcall(self.on_sync, reason)
-    if not ok then logger.warn("Podcasts: progress sync:", err) end
+    if not ok then logger.warn("Podcasts: progress sync:", require("feed.url").redact_text(tostring(err))) end
 end
 
 --- Whether an episode is open in the player: playing, paused or loading.
@@ -390,6 +406,10 @@ function Listening:tick()
     local player = self.player
     if not player then return nil end
     local state = player:tick()
+    if self:is_active() and self:_stalled(state) then
+        self:_stop_stalled()
+        return player.state
+    end
     if self.sleep:is_active() and self:is_active() and self.sleep:tick(player) == "expired" then
         self:_slept()
         return player.state
@@ -401,6 +421,45 @@ function Listening:tick()
         self:save_position()
     end
     return state
+end
+
+--- Whether the player has sat opening or buffering, its position not
+-- moving, for STALL_SECONDS. Any other state, a new item or a position that
+-- moved starts the count again.
+function Listening:_stalled(state)
+    local player = self.player
+    if state ~= "opening" and state ~= "buffering" then
+        self._stall = nil
+        return false
+    end
+    local elapsed = tonumber(player.status and player.status.elapsed)
+    local now = self.clock()
+    local stall = self._stall
+    if not stall or stall.item ~= player.item or stall.elapsed ~= elapsed or now < stall.since then
+        self._stall = { since = now, elapsed = elapsed, item = player.item }
+        return false
+    end
+    return now - stall.since >= Listening.STALL_SECONDS
+end
+
+--- The player hung: keep the place, stop it, and say so -- without the
+-- episode's address, which can carry a private feed's token.
+function Listening:_stop_stalled()
+    local player = self.player
+    self._stall = nil
+    self:save_position()
+    self:_stop_background()
+    if self.now_playing then
+        local screen = self.now_playing
+        self.now_playing = nil
+        screen:close()
+    end
+    player:stop()
+    self.sleep:cancel(player)
+    UIManager:show(InfoMessage:new{
+        text = _("Playback stopped: the episode stopped loading. Your place is saved."),
+        timeout = 5,
+    })
 end
 
 --- The sleep timer ran out: keep the place, stop, then put the volume back

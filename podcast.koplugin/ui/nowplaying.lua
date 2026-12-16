@@ -44,6 +44,7 @@ local SleepTimer = require("sleeptimer")
 local Speed = require("speed")
 local Transcript = require("feed.transcript")
 local TranscriptView = require("ui/transcript")
+local Url = require("feed.url")
 
 local NowPlaying = {}
 NowPlaying.__index = NowPlaying
@@ -84,7 +85,7 @@ function NowPlaying:_status_text()
     if state == "opening" or state == "buffering" then
         lines[#lines + 1] = _("Loading…")
     elseif state == "error" then
-        lines[#lines + 1] = _("Error: ") .. tostring(player.status.error or "?")
+        lines[#lines + 1] = _("Error: ") .. Url.redact_text(tostring(player.status.error or "?"))
     else
         local elapsed = tonumber(player.status.elapsed) or 0
         local duration = self:_duration() or 0
@@ -717,7 +718,9 @@ function NowPlaying:_schedule_poll()
         local message = self.player.status.error
         if state == "error" and message ~= nil and message ~= "" then
             UIManager:show(InfoMessage:new{
-                text = _("Playback stopped: ") .. tostring(message),
+                -- The GStreamer backend's reason is the tail of its log,
+                -- which can quote the address it was fetching.
+                text = _("Playback stopped: ") .. Url.redact_text(tostring(message)),
             })
             self:close()
             return
