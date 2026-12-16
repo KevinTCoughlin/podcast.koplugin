@@ -506,3 +506,186 @@ describe("Parser fuzz findings (OPML loop)", function()
         end)
     end)
 end)
+
+describe("Parser.parse repeated guids", function()
+    local sha256 = require("feed.sha256")
+
+    local function item(guid, url, extra)
+        return string.format('<item><title>%s</title>%s%s<enclosure url="%s" type="audio/mpeg"/></item>',
+            url, guid and ("<guid>" .. guid .. "</guid>") or "", extra or "", url)
+    end
+
+    it("gives a repeat its own guid, from its audio URL, as podr-service does", function()
+        local feed = Parser.parse(rss(nil, item("dup", "http://x/a.mp3") .. item("dup", "http://x/b.mp3")))
+        assert_.equal("dup", feed.episodes[1].guid)
+        assert_.equal("dup#" .. sha256("http://x/b.mp3"):sub(1, 12), feed.episodes[2].guid)
+        assert_.equal("dup#e504c824dfa1", feed.episodes[2].guid)
+    end)
+
+    it("numbers identical copies in feed order", function()
+        local copy = item("dup", "http://x/a.mp3")
+        local feed = Parser.parse(rss(nil, copy .. copy .. copy))
+        local stem = "dup#" .. sha256("http://x/a.mp3"):sub(1, 12)
+        assert_.equal("dup", feed.episodes[1].guid)
+        assert_.equal(stem, feed.episodes[2].guid)
+        assert_.equal(stem .. "-2", feed.episodes[3].guid)
+    end)
+
+    it("never collides with a guid the feed already used", function()
+        local stem = "dup#" .. sha256("http://x/b.mp3"):sub(1, 12)
+        local feed = Parser.parse(rss(nil, item("dup", "http://x/a.mp3") .. item(stem, "http://x/c.mp3")
+            .. item("dup", "http://x/b.mp3")))
+        assert_.equal(stem, feed.episodes[2].guid)
+        assert_.equal(stem .. "-2", feed.episodes[3].guid)
+    end)
+
+    it("names a guid-less repeat (two items, one audio URL) the same way", function()
+        local feed = Parser.parse(rss(nil, item(nil, "http://x/a.mp3") .. item(nil, "http://x/a.mp3")))
+        assert_.equal("http://x/a.mp3", feed.episodes[1].guid)
+        assert_.equal("http://x/a.mp3#" .. sha256("http://x/a.mp3"):sub(1, 12), feed.episodes[2].guid)
+    end)
+
+    it("keeps repeats apart in the library: state and download file", function()
+        local Library = require("library")
+        local feed = Parser.parse(rss(nil, item("dup", "http://x/a.mp3") .. item("dup", "http://x/b.mp3")),
+            { feed_url = "http://x/feed" })
+        local library = Library.new{ path = os.tmpname() .. ".lua", download_dir = "/nonexistent" }
+        library:set_played(feed.episodes[1], true)
+        assert_.falsy(library:is_played(feed.episodes[2]), "playing one marked the other")
+        assert_.truthy(library:episode_path(feed.episodes[1]) ~= library:episode_path(feed.episodes[2]),
+            "the second would play the first's download")
+    end)
+
+    -- Seeded property: guids are unique, a new episode at the top (with a
+    -- fresh guid) or older ones revealed at the bottom leave every key alone,
+    -- and a capped parse names its items as the full one does.
+    it("keeps every key stable across refreshes (300 seeded feeds)", function()
+        local Fuzz = require("fuzz")
+        for seed = 1, 300 do
+            local r = Fuzz.rng(seed)
+            local items = {}
+            for index = 1, r.int(1, 12) do
+                local guid = r.chance(0.15) and nil or ("g" .. r.int(1, 4))
+                local url = "http://x/" .. r.int(1, 5) .. ".mp3"
+                items[index] = item(guid, url, r.chance(0.5) and "<pubDate>15 Jan 2026</pubDate>" or "")
+            end
+            local function keys(list, cap)
+                local feed = Parser.parse(rss(nil, table.concat(list)), { max_episodes = cap })
+                local out = {}
+                for index, episode in ipairs(feed.episodes) do out[index] = episode.guid end
+                return out
+            end
+            local before = keys(items)
+            local seen = {}
+            for _, guid in ipairs(before) do
+                assert_.falsy(seen[guid], "seed " .. seed .. ": guid repeated: " .. guid)
+                seen[guid] = true
+            end
+            local newer = { item("fresh-" .. seed, "http://x/new.mp3") }
+            for index, text in ipairs(items) do newer[index + 1] = text end
+            local after = keys(newer)
+            for index, guid in ipairs(before) do
+                assert_.equal(guid, after[index + 1], "seed " .. seed .. ": a new episode moved a key")
+            end
+            local older = {}
+            for index, text in ipairs(items) do older[index] = text end
+            older[#older + 1] = item("g1", "http://x/old.mp3")
+            local revealed = keys(older)
+            for index, guid in ipairs(before) do
+                assert_.equal(guid, revealed[index], "seed " .. seed .. ": an older episode moved a key")
+            end
+            local cap = r.int(1, #items)
+            local capped = keys(items, cap)
+            for index, guid in ipairs(capped) do
+                assert_.equal(before[index], guid, "seed " .. seed .. ": a capped parse named it differently")
+            end
+        end
+    end)
+end)
+
+describe("Parser.parse bounds", function()
+    it("stops at MAX_EPISODES however many items a feed has", function()
+        local saved = Parser.MAX_EPISODES
+        Parser.MAX_EPISODES = 50
+        local ok, feed = pcall(Parser.parse, rss(nil, string.rep('<item><enclosure url="http://x/a.mp3"/></item>', 200)))
+        Parser.MAX_EPISODES = saved
+        assert_.truthy(ok, feed)
+        assert_.len(50, feed.episodes)
+    end)
+
+    it("caps a larger max_episodes at MAX_EPISODES", function()
+        local saved = Parser.MAX_EPISODES
+        Parser.MAX_EPISODES = 5
+        local ok, feed = pcall(Parser.parse, rss(nil, string.rep('<item><enclosure url="http://x/a.mp3"/></item>', 20)),
+            { max_episodes = 10 })
+        Parser.MAX_EPISODES = saved
+        assert_.truthy(ok, feed)
+        assert_.len(5, feed.episodes)
+    end)
+end)
+
+describe("Parser.parse encodings", function()
+    local Xml = require("feed.xml")
+    local function latin1_feed(declared, title)
+        return '<?xml version="1.0" encoding="' .. declared .. '"?><rss><channel><title>' .. title ..
+            '</title><item><title>' .. title .. '</title><enclosure url="http://x/a.mp3"/></item></channel></rss>'
+    end
+
+    it("reads a feed declared ISO-8859-1 as Latin-1", function()
+        local feed = Parser.parse(latin1_feed("ISO-8859-1", "Caf\233 cr\232me"))
+        assert_.equal("Caf\195\169 cr\195\168me", feed.channel.title)
+        assert_.equal("Caf\195\169 cr\195\168me", feed.episodes[1].title)
+    end)
+
+    it("reads Windows-1252 punctuation as what it means", function()
+        local feed = Parser.parse(latin1_feed("windows-1252", "It\146s \147new\148 \150 \128 5"))
+        assert_.equal("It\226\128\153s \226\128\156new\226\128\157 \226\128\147 \226\130\172 5", feed.channel.title)
+    end)
+
+    it("leaves a feed that declares Latin-1 but is UTF-8 alone", function()
+        local feed = Parser.parse(latin1_feed("iso-8859-1", "Caf\195\169"))
+        assert_.equal("Caf\195\169", feed.channel.title)
+    end)
+
+    it("reads UTF-16, either byte order, from its byte order mark", function()
+        local text = '<?xml version="1.0" encoding="UTF-16"?><rss><channel><title>Caf\195\169</title>' ..
+            '<item><title>x</title><enclosure url="http://x/a.mp3"/></item></channel></rss>'
+        -- UTF-8 to UTF-16 for this BMP-only text.
+        local function utf16(s, little)
+            local out = {}
+            for char in s:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+                local code = char:byte(1)
+                if #char == 2 then code = (code % 32) * 64 + char:byte(2) % 64 end
+                local high, low = math.floor(code / 256), code % 256
+                out[#out + 1] = little and string.char(low, high) or string.char(high, low)
+            end
+            return (little and "\255\254" or "\254\255") .. table.concat(out)
+        end
+        for _, little in ipairs({ true, false }) do
+            local feed = Parser.parse(utf16(text, little))
+            assert_.truthy(feed, "not parsed")
+            assert_.equal("Caf\195\169", feed.channel.title)
+            assert_.len(1, feed.episodes)
+        end
+    end)
+
+    it("decodes a surrogate character reference to U+FFFD, never broken UTF-8", function()
+        local text = Xml.decode_entities("a&#xD800;b&#57343;c")
+        assert_.equal("a\239\191\189b\239\191\189c", text)
+        assert_.equal(text, Xml.valid_utf8(text))
+    end)
+
+    it("checks a whole document's UTF-8 without a copy, and agrees with valid_utf8", function()
+        local Fuzz = require("fuzz")
+        local r = Fuzz.rng(7)
+        local pieces = { "a", "\195\169", "\226\128\148", "\240\159\152\128", "\128", "\192\128", "\237\160\128",
+            "\244\144\128\128", "\224\128\128", "\255", "\194" }
+        for _ = 1, 2000 do
+            local parts = {}
+            for index = 1, r.int(0, 8) do parts[index] = r.pick(pieces) end
+            local text = table.concat(parts)
+            assert_.equal(Xml.valid_utf8(text) == text, Xml.is_utf8(text), "disagree on " .. text:gsub(".", function(c)
+                return string.format("\\%d", c:byte()) end))
+        end
+    end)
+end)

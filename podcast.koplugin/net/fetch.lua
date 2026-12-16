@@ -48,6 +48,11 @@ Fetch.__index = Fetch
 local DEFAULT_TIMEOUT = 30
 local MAX_REDIRECTS = 10
 
+--- The largest feed `get` takes into memory. Real feeds run to a few
+-- megabytes; one that never ends, or a 500 MB file at a feed's address, was
+-- read whole into a device with no swap.
+Fetch.MAX_FEED_BYTES = 32 * 1024 * 1024
+
 --- Distinct from every other error string, so callers can compare against it.
 Fetch.NOT_MODIFIED = "not modified"
 
@@ -197,6 +202,7 @@ function CurlFetch:get(url, opts)
         -- what says whether a move was permanent.
         "-D", shell_escape(header_path),
         "-w", "'%{http_code} %{url_effective}'",
+        "--max-filesize", tostring(Fetch.MAX_FEED_BYTES),
     }
     for name, value in pairs(conditional_headers({}, opts)) do
         parts[#parts + 1] = "-H"
@@ -214,7 +220,9 @@ function CurlFetch:get(url, opts)
     local code, final_url = written:match("^(%d+)%s*(%S*)")
     code = tonumber(code)
 
-    local handle = io.open(body_path, "r")
+    -- --max-filesize only stops a response that says how long it is.
+    local too_large = file_size(body_path) > Fetch.MAX_FEED_BYTES
+    local handle = not too_large and io.open(body_path, "r")
     local body = handle and handle:read("*a") or nil
     if handle then handle:close() end
     os.remove(body_path)
@@ -224,6 +232,11 @@ function CurlFetch:get(url, opts)
     if handle then handle:close() end
     os.remove(header_path)
 
+    local last = responses[#responses] or { headers = {} }
+    -- One that says it is too long is refused by curl before any of it is
+    -- written, leaving no body and a 200.
+    local length = tonumber(last.headers["content-length"])
+    if too_large or (length and length > Fetch.MAX_FEED_BYTES) then return nil, "feed too large" end
     if not code or code == 0 then return nil, "request failed" end
 
     local hops = {}
@@ -231,7 +244,6 @@ function CurlFetch:get(url, opts)
         if REDIRECT_CODES[responses[index].code] then hops[#hops + 1] = responses[index].code end
     end
     if final_url == "" then final_url = url end
-    local last = responses[#responses] or { headers = {} }
     return finish_get(code, body, header_info({
         url = final_url,
         moved_to = permanent_target(url, hops, final_url),
@@ -348,13 +360,27 @@ function KoreaderFetch:get(url, opts)
     while true do
         local client = current:match("^https:") and require("ssl.https") or require("socket.http")
         local sink = {}
+        local table_sink, received, too_large = ltn12.sink.table(sink), 0, false
         local ok, code, response_headers = client.request{
             url = current,
             method = "GET",
             headers = headers,
-            sink = ltn12.sink.table(sink),
+            sink = function(chunk, err)
+                if chunk then
+                    received = received + #chunk
+                    if received > Fetch.MAX_FEED_BYTES then
+                        too_large = true
+                        return nil, "feed too large"
+                    end
+                end
+                return table_sink(chunk, err)
+            end,
             redirect = false,
         }
+        if too_large then
+            socketutil:reset_timeout()
+            return nil, "feed too large"
+        end
         if not ok then
             socketutil:reset_timeout()
             return nil, tostring(code or "request failed")
@@ -385,7 +411,6 @@ function KoreaderFetch:download(url, path, opts)
     opts = opts or {}
     local extra = extra_headers(opts.headers)
     if extra == false then return file_size(path), "unsafe request header" end
-    local ltn12 = require("ltn12")
     local socketutil = require("socketutil")
     local client = url:match("^https:") and require("ssl.https") or require("socket.http")
 
@@ -402,7 +427,25 @@ function KoreaderFetch:download(url, path, opts)
     local handle, open_err = io.open(path, mode)
     if not handle then return already, tostring(open_err) end
 
-    local sink = ltn12.sink.file(handle)   -- closes the handle itself
+    -- Not ltn12.sink.file, which ignores what closing the file says: a full
+    -- disk often shows only when the last buffer is flushed, and the
+    -- download was reported complete with the end of the file missing.
+    local write_error
+    local function file_sink(chunk)
+        if io.type(handle) ~= "file" then return nil, write_error or "file closed" end
+        if chunk == nil then
+            local closed, close_err = handle:close()
+            if not closed then write_error = tostring(close_err or "cannot write the file") end
+            return 1
+        end
+        local written, err = handle:write(chunk)
+        if not written then
+            write_error = tostring(err or "cannot write the file")
+            return nil, write_error
+        end
+        return 1
+    end
+    local sink = file_sink
     local too_large = false
     if opts.max_bytes then
         -- Stops the transfer, rather than filling the disk, once a response
@@ -424,7 +467,7 @@ function KoreaderFetch:download(url, path, opts)
     local redirect
     if extra then redirect = false end
     socketutil:set_timeout(opts.timeout or DEFAULT_TIMEOUT, opts.timeout or DEFAULT_TIMEOUT)
-    local ok, code = client.request{
+    local ok, code, response_headers = client.request{
         url = url,
         method = "GET",
         headers = headers,
@@ -434,16 +477,40 @@ function KoreaderFetch:download(url, path, opts)
         redirect = redirect,
     }
     socketutil:reset_timeout()
+    -- An error part way leaves the sink unclosed.
+    if io.type(handle) == "file" then
+        local closed, close_err = handle:close()
+        if not closed and not write_error then write_error = tostring(close_err or "cannot write the file") end
+    end
 
     if too_large then
         os.remove(path)
         return 0, "file too large"
+    end
+    if write_error then
+        -- What did reach the disk is the start of the file, and is kept to
+        -- resume from once there is room.
+        return file_size(path), "cannot write the file: " .. write_error
     end
     code = tonumber(code)
     if not ok then
         local size = file_size(path)
         if size > already then return size, "download interrupted (partial file kept)" end
         return size, tostring(code or "request failed")
+    end
+
+    if already > 0 and code == 416 then
+        -- Nothing left to send: the whole file is already here, which is
+        -- where a download cut off after its last byte (or killed before it
+        -- was recorded) resumes. curl reads it the same way. Every attempt
+        -- used to fail with "HTTP 416", until the queue gave up on it. When
+        -- the server's length disagrees, what is here is not that file.
+        local size = truncate(path, already)
+        local range = type(response_headers) == "table" and response_headers["content-range"]
+        local total = type(range) == "string" and tonumber(range:match("^%s*bytes%s+%*/(%d+)"))
+        if size == already and (not total or total == already) then return size, nil end
+        os.remove(path)
+        return 0, "HTTP 416; retry from the beginning"
     end
 
     if already > 0 and code == 200 then
@@ -458,7 +525,12 @@ function KoreaderFetch:download(url, path, opts)
         -- the download queue would count the page as progress).
         return truncate(path, already), "HTTP " .. tostring(code)
     end
-    return file_size(path), nil
+    local size = file_size(path)
+    if size == 0 then
+        os.remove(path)
+        return 0, "server returned an empty file"
+    end
+    return size, nil
 end
 
 --- `kind` is "auto", "curl", "koreader", or a table implementing get/download.

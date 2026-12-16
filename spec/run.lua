@@ -22,6 +22,7 @@ local specs = {
     "xml_spec",
     "datetime_spec",
     "url_spec",
+    "sha256_spec",
     "parser_spec",
     "opml_spec",
     "transcript_spec",

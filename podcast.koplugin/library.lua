@@ -106,14 +106,59 @@ function Library.new(opts)
     return self
 end
 
-function Library:load()
-    local chunk = loadfile(self.path)
-    if not chunk then return false end
+--- The library file at `path` as a table, or nil when it is missing or does
+-- not read as one.
+local function read_library(path)
+    local chunk = loadfile(path)
+    if not chunk then return nil end
+    -- Data: give it nothing to call.
+    if setfenv then setfenv(chunk, {}) end
     local ok, data = pcall(chunk)
-    if not ok or type(data) ~= "table" then return false end
-    self.data.subscriptions = data.subscriptions or {}
-    self.data.episode_state = data.episode_state or {}
-    self.data.episodes_by_feed = data.episodes_by_feed or {}
+    if not ok or type(data) ~= "table" then return nil end
+    return data
+end
+
+--- `value` when it is a table of tables, keeping only the entries that are;
+-- with `string_keys`, only those under a string key.
+local function table_of_tables(value, string_keys)
+    if type(value) ~= "table" then return {} end
+    for key, entry in pairs(value) do
+        if type(entry) ~= "table" or (string_keys and type(key) ~= "string") then value[key] = nil end
+    end
+    return value
+end
+
+--- Reads the library. A file that is there but does not read (cut short by
+-- a power cut, or broken by hand) is set aside as `<path>.corrupt` rather
+-- than left for the next save to replace with an empty library, and the copy
+-- the last save kept (`<path>.old`) is read instead.
+function Library:load()
+    local data = read_library(self.path)
+    if not data then
+        local handle = io.open(self.path, "rb")
+        if handle then
+            handle:close()
+            os.remove(self.path .. ".corrupt")
+            os.rename(self.path, self.path .. ".corrupt")
+        end
+        data = read_library(self.path .. ".old")
+    end
+    if not data then return false end
+    -- Checked as far as every reader relies on: one bad value must not make
+    -- the whole library unreadable.
+    local subscriptions = {}
+    if type(data.subscriptions) == "table" then
+        for _, subscription in ipairs(data.subscriptions) do
+            if type(subscription) == "table" and type(subscription.url) == "string" then
+                subscriptions[#subscriptions + 1] = subscription
+            end
+        end
+    end
+    self.data.subscriptions = subscriptions
+    self.data.episode_state = table_of_tables(data.episode_state, true)
+    local by_feed = table_of_tables(data.episodes_by_feed, true)
+    for _, states in pairs(by_feed) do table_of_tables(states, true) end
+    self.data.episodes_by_feed = by_feed
     self.data.settings = type(data.settings) == "table" and data.settings or nil
     self.data.new_episodes = type(data.new_episodes) == "table" and data.new_episodes or nil
     -- Checked entry by entry when it is read (queue.lua).
@@ -127,22 +172,49 @@ end
 
 --- Writes `text` to `path` through a temporary file and a rename, creating the
 -- directory on demand, so a crash or a killed subprocess mid-write leaves the
--- previous file intact rather than half of a new one.
-local function write_atomically(path, text)
+-- previous file intact rather than half of a new one. With `keep_old`, the
+-- file it replaces is kept as `<path>.old`.
+local function process_tag()
+    local ok, pid = pcall(function()
+        local ffi = require("ffi")
+        pcall(ffi.cdef, "int getpid(void);")
+        return ffi.C.getpid()
+    end)
+    if ok and tonumber(pid) then return "." .. tostring(tonumber(pid)) end
+    return "." .. tostring(math.random(1e9))
+end
+
+local function write_atomically(path, text, keep_old)
     -- There is no mkdir in plain Lua.
     local dir = path:match("^(.*)/[^/]+$")
     if dir then os.execute("mkdir -p '" .. dir:gsub("'", "'\\''") .. "' 2>/dev/null") end
 
-    local tmp = path .. ".tmp"
+    -- A name of this process's own: two processes writing the same file (two
+    -- subprocesses saving the feed cache, say) through one shared temporary
+    -- file interleaved their bytes and renamed the mixture into place.
+    local tmp = path .. ".tmp" .. process_tag()
     local handle = io.open(tmp, "wb")
     if not handle then return false end
     local ok = handle:write(text)
-    handle:close()
-    if not ok then
+    -- A full disk often shows only when the buffer is flushed.
+    local closed = handle:close()
+    if not ok or not closed then
         os.remove(tmp)
         return false
     end
-    return os.rename(tmp, path)
+    if keep_old then
+        -- The copy Library:load falls back on. A crash between the renames
+        -- leaves no file at `path`, and load reads this instead.
+        local current = io.open(path, "rb")
+        if current then
+            current:close()
+            os.remove(path .. ".old")
+            os.rename(path, path .. ".old")
+        end
+    end
+    if os.rename(tmp, path) then return true end
+    os.remove(tmp)
+    return false
 end
 
 Library.write_atomically = write_atomically
@@ -155,7 +227,7 @@ function Library:save()
     local text = "-- podcast.koplugin library. Edit with care.\nreturn " ..
         serialize(self.data) .. "\n"
     self.data.episode_state = legacy
-    return write_atomically(self.path, text)
+    return write_atomically(self.path, text, true)
 end
 
 function Library:subscriptions()
@@ -213,6 +285,38 @@ function Library:validators(url)
     return { etag = subscription.etag, last_modified = subscription.last_modified }
 end
 
+--- Folds `from`, an episode's state under a feed's old URL, into `into`,
+-- its state under the new one. Played beats unplayed; otherwise the later
+-- place wins; a download, transcript or chapters only one side has is kept.
+local function merge_state(into, from)
+    if from.played and not into.played then
+        into.played, into.played_at, into.position = true, from.played_at, nil
+    elseif not into.played and (tonumber(from.position) or 0) > (tonumber(into.position) or 0) then
+        into.position = from.position
+    end
+    if into.path == nil and from.path ~= nil then
+        into.path, into.size, into.downloaded_at = from.path, from.size, from.downloaded_at
+        into.track_paths = from.track_paths
+    end
+    for _, key in ipairs({ "transcript", "chapters", "title", "tracks_done", "partial_tracks" }) do
+        if into[key] == nil then into[key] = from[key] end
+    end
+end
+
+--- The URL a feed has now, following any permanent redirect this library
+-- recorded since it was loaded. Stored state is renamed when the move is
+-- made; this is for episode tables made before it.
+function Library:current_feed_url(feed_url)
+    local moves = self.moves
+    if not moves or feed_url == nil then return feed_url end
+    local hops = 0
+    while moves[feed_url] and hops < 32 do
+        feed_url = moves[feed_url]
+        hops = hops + 1
+    end
+    return feed_url
+end
+
 --- Moves a subscription to a new URL after a permanent redirect, taking its
 -- episode state along. If the new URL is already a subscription of its own,
 -- the two are merged into that one. Returns the subscription now at `new_url`.
@@ -226,10 +330,43 @@ function Library:rename_feed(old_url, new_url)
     if moving then
         local target = by_feed[new_url] or {}
         for guid, state in pairs(moving) do
-            if target[guid] == nil then target[guid] = state end
+            if target[guid] == nil then
+                target[guid] = state
+            else
+                merge_state(target[guid], state)
+            end
         end
         by_feed[new_url] = target
     end
+
+    -- The download queue and up next hold slim episodes with their feed's
+    -- URL: left alone, a queued download landed under the old URL, where the
+    -- episode list no longer looks, and up next lost its place marks. An
+    -- entry already there under the new URL keeps its place, which comes
+    -- first; the lists are checked again when next read (queue.lua,
+    -- upnext.lua), which drops the later copy.
+    for _, list_key in ipairs({ "queue", "up_next" }) do
+        local list = self.data[list_key]
+        if type(list) == "table" then
+            local renamed = {}
+            for index, entry in ipairs(list) do
+                if type(entry) == "table" and entry.feed_url == old_url then entry.feed_url = new_url end
+                renamed[index] = entry
+            end
+            -- A new table, so a list already checked is checked again.
+            self.data[list_key] = renamed
+        end
+    end
+
+    -- Episode tables already handed out (the one playing, a download
+    -- running, a list on screen) still carry the old URL; lookups follow
+    -- the move for the rest of this session (see Library:current_feed_url).
+    self.moves = self.moves or {}
+    for from, to in pairs(self.moves) do
+        if to == old_url then self.moves[from] = new_url end
+    end
+    self.moves[old_url] = new_url
+    self.moves[new_url] = nil
 
     local inbox = self.data.new_episodes
     if type(inbox) == "table" and inbox[old_url] ~= nil then
@@ -312,7 +449,7 @@ local function lookup(self, episode, create)
     local guid = episode and episode.guid
     if not guid then return nil end
     local legacy = self.data.episode_state
-    local feed_url = episode.feed_url
+    local feed_url = self:current_feed_url(episode.feed_url)
     if not feed_url then
         if create and not legacy[guid] then legacy[guid] = {} end
         return legacy[guid]

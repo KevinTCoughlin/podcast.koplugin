@@ -120,8 +120,10 @@ function Queue.find(library, episode)
         or type(episode.guid) ~= "string" then
         return nil
     end
+    -- An episode table from before a permanent redirect has the old URL.
+    local feed_url = library.current_feed_url and library:current_feed_url(episode.feed_url) or episode.feed_url
     for index, entry in ipairs(Queue.entries(library)) do
-        if entry.feed_url == episode.feed_url and entry.guid == episode.guid then return index, entry end
+        if entry.feed_url == feed_url and entry.guid == episode.guid then return index, entry end
     end
     return nil
 end
@@ -135,6 +137,8 @@ end
 function Queue.add(library, episode, now)
     local entry = Library.slim_episode(episode)
     if not entry then return false, "invalid" end
+    -- An episode table from before a permanent redirect has the old URL.
+    if library.current_feed_url then entry.feed_url = library:current_feed_url(entry.feed_url) end
     if Queue.contains(library, entry) then return false, "queued" end
     if library:is_downloaded(entry) then return false, "downloaded" end
     local entries = Queue.entries(library)
@@ -212,8 +216,9 @@ end
 -- (`progressed`) keeps its count. Returns the entry, or nil if it is gone.
 function Queue.record_failure(library, episode, err, progressed)
     local entries = Queue.entries(library)
+    local feed_url = library.current_feed_url and library:current_feed_url(episode.feed_url) or episode.feed_url
     for _, entry in ipairs(entries) do
-        if entry.feed_url == episode.feed_url and entry.guid == episode.guid then
+        if entry.feed_url == feed_url and entry.guid == episode.guid then
             if not progressed then entry.attempts = math.min(Queue.MAX_ATTEMPTS, entry.attempts + 1) end
             entry.failed = entry.attempts >= Queue.MAX_ATTEMPTS or nil
             entry.last_error = err and tostring(err):sub(1, Queue.MAX_ERROR_BYTES) or nil
