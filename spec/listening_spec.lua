@@ -11,6 +11,7 @@
 
 local Chapters = require("feed.chapters")
 local Library = require("library")
+local MultiTrack = require("multitrack")
 local NullBackend = require("koaudio.backends.null")
 local Player = require("koaudio.player")
 
@@ -155,6 +156,30 @@ local function moving_backend()
     function backend:pause() advance(self); self.paused = true; return NullBackend.pause(self) end
     function backend:resume() advance(self); self.paused = false; return NullBackend.resume(self) end
     function backend:seek_to(n) advance(self); self.position = n; return true end
+    return backend
+end
+
+--- moving_backend, ending each file at its length the way mpv does (an
+-- `error` with no message). `ended_at` and `opened_at` record the clock.
+local function file_backend()
+    local backend = moving_backend()
+    local play, poll = backend.play, backend.poll
+    backend.ended_at, backend.opened_at = {}, {}
+    function backend:play(item, opts)
+        self.length = item.duration
+        self.opened_at[#self.opened_at + 1] = clock.now
+        return play(self, item, opts)
+    end
+    function backend:poll()
+        local status = poll(self)
+        if self.running and self.length and self.position >= self.length then
+            -- When it actually ran out, not when someone looked.
+            self.ended_at[#self.ended_at + 1] = clock.now - (self.position - self.length) / (self.speed or 1)
+            self.running = false
+        end
+        if not self.running and self.length then return { state = "error", error = "" } end
+        return status
+    end
     return backend
 end
 
@@ -305,6 +330,36 @@ describe("Playback across the file manager and the reader", function()
         assert_.equal(0, UI:count(listening._background))
         assert_.falsy(entry(fm, "Now playing").enabled_func())
     end)
+
+    for _, speed in ipairs({ 1, 1.5 }) do
+        it(string.format("at %g×, opens a book's next file within a moment of the last one ending, " ..
+            "with Now playing closed", speed), function()
+            local listening = fresh_process()
+            local backend = file_backend()
+            listening._new_player = function()
+                return MultiTrack.install(Player.new{ backend_instance = backend })
+            end
+            local fm = instance("filemanager")
+            local player = fm:_get_player()
+            player:set_speed(speed)
+            local book = { guid = "book-1", feed_url = "abs://book", title = "A Book", kind = "file",
+                url = "track-1", tracks = { { url = "track-1", duration = 31.6 },
+                    { url = "track-2", duration = 47.3 }, { url = "track-3", duration = 20 } } }
+            assert(player:play(book))
+            player:tick()
+            listening:started(book)
+            listening.now_playing:close()
+            UI.advance(95 / speed)
+            assert_.len(2, backend.ended_at)
+            assert_.len(3, backend.opened_at)
+            for index = 1, 2 do
+                local gap = backend.opened_at[index + 1] - backend.ended_at[index]
+                assert_.truthy(gap >= 0 and gap <= 0.3,
+                    string.format("file %d: the next opened %.2f s after it ended", index, gap))
+            end
+            listening:stop()
+        end)
+    end
 
     for _, event in ipairs({ "onExit", "onRestart", "onPowerOff", "onReboot" }) do
         it("stops on " .. event:sub(3) .. " from whichever screen is up, and keeps the place", function()

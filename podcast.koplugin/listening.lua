@@ -64,6 +64,9 @@ Listening.__index = Listening
 --- Seconds between background ticks while something plays. A tick is a read
 -- of the status file, never a repaint.
 Listening.TICK_SECONDS = 5
+--- Seconds between ticks while a book's file is about to end, so the next
+-- file opens within a moment of the last one stopping (multitrack.lua).
+Listening.TRACK_END_SECONDS = 0.25
 
 local shared = nil
 
@@ -253,14 +256,22 @@ function Listening:_slept()
 end
 
 --- Seconds to the next background tick: the usual interval, or sooner when
--- the sleep timer is due sooner. Never under a second: positions are whole
--- seconds, so waking more often would only spin.
+-- the sleep timer is due sooner (never under a second for it: positions are
+-- whole seconds, so waking more often would only spin), or when a book's
+-- file is about to end. Then it ticks every TRACK_END_SECONDS until the next
+-- file opens: the end is a state, reported at once, not a position.
 function Listening:_next_tick()
+    local next_tick = Listening.TICK_SECONDS
     local wake = self.sleep:next_wake(self.player)
     if wake and wake == wake then
-        return math.max(1, math.min(Listening.TICK_SECONDS, wake))
+        next_tick = math.max(1, math.min(next_tick, wake))
     end
-    return Listening.TICK_SECONDS
+    local backend = self.player and self.player.backend
+    local track_end = backend and backend.next_wake and backend:next_wake()
+    if track_end and track_end == track_end then
+        next_tick = math.min(next_tick, math.max(Listening.TRACK_END_SECONDS, track_end))
+    end
+    return next_tick
 end
 
 -- Sleep timer ----------------------------------------------------------------

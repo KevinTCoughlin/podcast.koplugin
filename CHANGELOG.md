@@ -380,6 +380,13 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
   seconds to parse, as did an `itunes:duration` with a long run of digits
   ending in anything but a digit.
 
+- Audiobookshelf books: the next file of a book started up to a background
+  tick (5 s) after the last one ended when now playing was closed, and up to
+  a second late with it open. The background tick now comes when the file
+  playing can first end, then every 0.25 s until it has (`MultiTrack:next_wake`).
+  Measured against Audiobookshelf 2.39.0 with mpv: from 3.56 s on average
+  (4.74 s at worst) to 0.32 s (0.43 s) with now playing closed.
+
 ### Not yet
 - Only the mpv audio backend exists, so playback does not work on any e-reader.
   Everything else — subscribing, refreshing, downloading — does.
@@ -394,5 +401,5 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
 - Audiobookshelf books: no cover art; no ebooks; a book's files must each
   have a length on the server; seeking into another file while paused
   starts it playing; the move from one file to the next has a short gap
-  (the backend restarts), and mpv only learns a file has ended up to a few
-  seconds late when now playing is closed (the background tick is 5 s).
+  while the backend restarts (about 0.06 s for mpv on a local server, on top
+  of up to 0.25 s to see the end; see Fixed).
