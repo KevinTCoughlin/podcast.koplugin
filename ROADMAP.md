@@ -94,7 +94,13 @@ Written after shoutkit.koplugin's UI was validated in the emulator, so the
   - [x] Sync listening progress both ways (`/api/me/progress`): pulled on
         opening a show and on Play, sent on pause, stop, sleep and about once
         a minute, queued offline; the newer `lastUpdate` wins
-  - [ ] Audiobook libraries (podcasts only so far)
+  - [x] Audiobook libraries: listed beside the podcast ones; books by title,
+        author and series (in series order); a book's detail with its
+        chapters and length. A book of many files plays as one timeline
+        (`multitrack.lua` wraps any backend, so none needs playlists),
+        downloads a file at a time through the queue, and syncs its place at
+        `/api/me/progress/<book>`, newest `lastUpdate` winning, queued
+        offline. Chapters, speed and the sleep timer work as for episodes
 - [ ] Publish to the `koreader-plugin` topic once a device backend works
 
 ## Explicitly not planned

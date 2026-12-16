@@ -385,9 +385,9 @@ function NowPlaying:_load_transcript()
     self.cues = parsed and parsed.cues
 end
 
---- Loads the episode's chapters once: the kept file a download wrote, or for
--- a download made before chapters existed, the MP3's own ID3 frames (a few
--- small reads, see feed/id3.lua).
+--- Loads the episode's chapters once: the kept file a download wrote, a
+-- book's own list, or for a download made before chapters existed, the
+-- MP3's own ID3 frames (a few small reads, see feed/id3.lua).
 function NowPlaying:_load_chapters()
     if self.chapters_loaded then return end
     self.chapters_loaded = true
@@ -395,6 +395,12 @@ function NowPlaying:_load_chapters()
     if path then
         self.chapters = Chapters.load(path)
         return
+    end
+    -- An Audiobookshelf book's, which come with it (on the whole book's
+    -- timeline, however many files it is).
+    if type(self.episode.chapter_list) == "table" then
+        self.chapters = Chapters.normalize(self.episode.chapter_list)
+        if self.chapters then return end
     end
     local audio = self.library:download_path(self.episode)
     if audio then self.chapters = require("feed.id3").chapters_from_file(audio) end

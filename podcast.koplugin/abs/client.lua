@@ -1,12 +1,17 @@
 --[[--
-An Audiobookshelf API client, for podcast libraries.
+An Audiobookshelf API client, for podcast and audiobook libraries.
 
 Audiobookshelf (https://www.audiobookshelf.org/) is a self-hosted server that
 already manages podcast libraries: it subscribes, downloads and keeps every
 episode, and remembers how far each user got. With this client the plugin can
 browse those libraries and play or download their episodes, as an
-alternative to fetching the RSS feeds itself. **Podcasts only**: audiobook
-libraries are listed as skipped, not browsed.
+alternative to fetching the RSS feeds itself.
+
+It browses audiobook libraries too. A book becomes one "episode" (see
+`parse_book`): its guid is the item id itself, which is how the rest of the
+plugin tells a book from a podcast episode (`Client.is_book`). A book of
+several files carries them as `tracks`, laid end to end (timeline.lua), and
+its chapters as `chapter_list`, both on the book's one timeline.
 
 The endpoints used, checked against Audiobookshelf 2.39.0 (its published API
 docs say themselves that they are out of date):
@@ -20,6 +25,10 @@ docs say themselves that they are out of date):
     GET  /api/items/<id>/file/<ino>             stream (Range works)
     GET  /api/items/<id>/file/<ino>/download    download (needs the user's
                                                 download permission)
+
+A book's files are its `media.tracks`, in order, each with its `ino`; its
+chapters are `media.chapters` ({ start, end, title }, seconds on the whole
+book).
 
 Every request but sign-in carries `Authorization: Bearer <access token>`. An
 access token lasts an hour by default, so one about to expire is refreshed
@@ -55,6 +64,8 @@ Client.MAX_EPISODES = 1000
 Client.MAX_TITLE_BYTES = 300
 Client.MAX_NOTES_BYTES = 20000
 Client.MAX_ID_BYTES = 100
+Client.MAX_BOOKS = 5000
+Client.MAX_TRACKS = 2000
 
 function Client.new(opts)
     opts = opts or {}
@@ -124,6 +135,13 @@ function Client.is_abs(episode)
     return type(episode) == "table" and Client.item_of(episode.feed_url) ~= nil
 end
 
+--- Whether `episode` is an Audiobookshelf book: its guid is its item's id.
+-- (An episode's id is never its show's.)
+function Client.is_book(episode)
+    local item_id = type(episode) == "table" and Client.item_of(episode.feed_url)
+    return item_id ~= nil and item_id ~= false and episode.guid == item_id
+end
+
 --- What /login and /auth/refresh return, as { access_token, refresh_token,
 -- legacy, username, user_id, server_version }, or nil.
 function Client.parse_login(data)
@@ -149,22 +167,28 @@ function Client.parse_login(data)
     return tokens
 end
 
---- GET /api/libraries: { podcasts = { { id, name } }, other = count }.
+--- GET /api/libraries: { podcasts = { { id, name, kind } }, books = { ... },
+-- other = count of libraries of neither kind }.
 function Client.parse_libraries(data)
     local list = type(data) == "table" and data.libraries
     if type(list) ~= "table" then return nil end
-    local out, other, seen = {}, 0, {}
+    local podcasts, books, other, seen = {}, {}, 0, {}
     for _, library in ipairs(list) do
         if type(library) == "table" and valid_id(library.id) and not seen[library.id] then
             seen[library.id] = true
-            if library.mediaType == "podcast" then
-                out[#out + 1] = { id = library.id, name = clean(library.name, Client.MAX_TITLE_BYTES) or library.id }
+            local into = (library.mediaType == "podcast" and podcasts) or (library.mediaType == "book" and books)
+            if into then
+                into[#into + 1] = {
+                    id = library.id,
+                    name = clean(library.name, Client.MAX_TITLE_BYTES) or library.id,
+                    kind = library.mediaType,
+                }
             else
                 other = other + 1
             end
         end
     end
-    return { podcasts = out, other = other }
+    return { podcasts = podcasts, books = books, other = other }
 end
 
 --- One page of GET /api/libraries/<id>/items: { shows = { { id, title,
@@ -259,6 +283,217 @@ function Client.parse_item(data, server)
     end)
     for _, episode in ipairs(show.episodes) do episode.index = nil end
     return show
+end
+
+
+--- "A, B" as { "A", "B" }: the names in one of the server's joined fields.
+local function split_names(text, limit)
+    local out = {}
+    text = clean(text, 2000)
+    if not text then return out end
+    for name in (text .. ", "):gmatch("(.-), ") do
+        name = clean(name, 200)
+        if name and #out < limit then out[#out + 1] = name end
+    end
+    return out
+end
+
+--- The minified `seriesName` ("Saga #2, Other") as { { name, sequence } }.
+-- A series name with ", " in it splits in two; the full item says it
+-- unambiguously, and parse_book reads that.
+local function parse_series_name(text)
+    local out = {}
+    for _, part in ipairs(split_names(text, 20)) do
+        local name, sequence = part:match("^(.-) #([%w%.%-]+)$")
+        out[#out + 1] = { name = name or part, sequence = sequence }
+    end
+    return out
+end
+
+--- A series sequence as a number for sorting ("2", "2.5", "1-3"), or nil.
+function Client.sequence_number(sequence)
+    local number = type(sequence) == "string" and tonumber(sequence:match("^%d+%.?%d*"))
+    return finite(number)
+end
+
+--- One page of GET /api/libraries/<id>/items for a book library (minified):
+-- { books = { { id, title, author, authors, series, duration, tracks } },
+-- total }. `series` is { { name, sequence } }.
+function Client.parse_books(data)
+    local results = type(data) == "table" and data.results
+    if type(results) ~= "table" then return nil end
+    local books = {}
+    for _, item in ipairs(results) do
+        if #books >= Client.MAX_BOOKS then break end
+        local media = type(item) == "table" and item.media
+        local metadata = type(media) == "table" and media.metadata
+        if type(metadata) == "table" and valid_id(item.id) and item.mediaType == "book" then
+            local authors = split_names(metadata.authorName, 20)
+            local duration = non_negative(media.duration, 1e7)
+            local tracks = non_negative(media.numTracks, 1e5) or non_negative(media.numAudioFiles, 1e5)
+            books[#books + 1] = {
+                id = item.id,
+                title = clean(metadata.title, Client.MAX_TITLE_BYTES) or "(untitled book)",
+                author = authors[1] and table.concat(authors, ", ") or nil,
+                authors = authors,
+                series = parse_series_name(metadata.seriesName),
+                duration = duration and math.floor(duration + 0.5) or nil,
+                tracks = tracks and math.floor(tracks) or nil,
+            }
+        end
+    end
+    local total = non_negative(data.total, 1e7)
+    return { books = books, total = total and math.floor(total) or #books }
+end
+
+local function ino_of(file)
+    local ino = type(file) == "table" and file.ino
+    if type(ino) == "number" and ino >= 0 and ino < 2^53 and ino == math.floor(ino) then
+        ino = string.format("%d", ino)
+    end
+    return valid_id(ino) and ino or nil
+end
+
+--- A file extension from the server (".m4b"), as "m4b", or nil.
+local function extension_of(file)
+    local metadata = type(file) == "table" and type(file.metadata) == "table" and file.metadata or {}
+    local ext = type(metadata.ext) == "string" and metadata.ext:match("^%.?(%w+)$")
+    if ext and #ext <= 5 then return ext:lower() end
+    return nil
+end
+
+local function format_seconds(seconds)
+    seconds = math.floor(seconds + 0.5)
+    local hours, minutes = math.floor(seconds / 3600), math.floor(seconds / 60) % 60
+    if hours > 0 then return string.format("%d:%02d:%02d", hours, minutes, seconds % 60) end
+    return string.format("%d:%02d", minutes, seconds % 60)
+end
+
+--- What a book's detail says: who wrote and reads it, the series, how long,
+-- how many files, then the description and the chapters.
+local function book_notes(book, metadata, description)
+    local lines = {}
+    if book.author then lines[#lines + 1] = "By " .. book.author end
+    local narrators = {}
+    for _, name in ipairs(type(metadata.narrators) == "table" and metadata.narrators or {}) do
+        name = clean(name, 200)
+        if name and #narrators < 10 then narrators[#narrators + 1] = name end
+    end
+    if #narrators > 0 then lines[#lines + 1] = "Read by " .. table.concat(narrators, ", ") end
+    for _, series in ipairs(book.series) do
+        lines[#lines + 1] = series.sequence and string.format("%s, book %s", series.name, series.sequence)
+            or series.name
+    end
+    local year = metadata.publishedYear
+    if type(year) == "string" and year:match("^%d%d%d%d$") then lines[#lines + 1] = "Published " .. year end
+    if book.duration then
+        local length = format_seconds(book.duration)
+        local files = book.tracks and #book.tracks or 1
+        lines[#lines + 1] = files > 1 and string.format("%s, in %d files", length, files) or length
+    end
+    if description then lines[#lines + 1] = "\n" .. description end
+    if book.chapter_list and #book.chapter_list > 0 then
+        lines[#lines + 1] = "\nChapters"
+        for index, chapter in ipairs(book.chapter_list) do
+            lines[#lines + 1] = string.format("%s  %s", format_seconds(chapter.start),
+                chapter.title or ("Chapter " .. index))
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+--- GET /api/items/<id>?expanded=1 for a book: the book as an episode the
+-- episode list, the player and the download queue take, or nil.
+--
+--   guid, feed_url   the item id, and "abs:<item id>"
+--   title, author, series, duration, size, description (the detail)
+--   url, download_url  the first file: with one file, the whole book (and
+--                    `ext`, its extension, for the downloaded file's name)
+--   tracks           with more than one file: { url, download_url, duration,
+--                    size, ext } in order; a file without a usable length
+--                    leaves the book unplayable (nil), since every position
+--                    after it would be wrong
+--   chapter_list     { start, title }, seconds on the whole book
+function Client.parse_book(data, server)
+    if type(data) ~= "table" or not valid_id(data.id) or type(server) ~= "string" then return nil end
+    if data.mediaType ~= nil and data.mediaType ~= "book" then return nil end
+    local media = data.media
+    if type(media) ~= "table" then return nil end
+    local metadata = type(media.metadata) == "table" and media.metadata or {}
+    local files = type(media.tracks) == "table" and #media.tracks > 0 and media.tracks or media.audioFiles
+    if type(files) ~= "table" then return nil end
+    local tracks, total, size, seen = {}, 0, 0, {}
+    for _, file in ipairs(files) do
+        if #tracks >= Client.MAX_TRACKS then return nil end
+        local ino = ino_of(file)
+        local duration = type(file) == "table" and non_negative(file.duration, 1e7)
+        if ino and not seen[ino] and not (type(file) == "table" and file.exclude == true) then
+            if not duration or duration <= 0 then return nil end
+            seen[ino] = true
+            local url = server .. "/api/items/" .. data.id .. "/file/" .. ino
+            local file_size = non_negative(type(file.metadata) == "table" and file.metadata.size, 1e13)
+            tracks[#tracks + 1] = {
+                url = url,
+                download_url = url .. "/download",
+                duration = duration,
+                size = file_size and math.floor(file_size) or nil,
+                ext = extension_of(file),
+            }
+            total = total + duration
+            size = size + (file_size or 0)
+        end
+    end
+    -- Nothing to play, or longer than any timeline (timeline.lua) takes.
+    if #tracks == 0 or total > require("timeline").MAX_SECONDS then return nil end
+
+    local authors = {}
+    for _, author in ipairs(type(metadata.authors) == "table" and metadata.authors or {}) do
+        local name = type(author) == "table" and clean(author.name, 200)
+        if name and #authors < 20 then authors[#authors + 1] = name end
+    end
+    if #authors == 0 then authors = split_names(metadata.authorName, 20) end
+    local series = {}
+    for _, entry in ipairs(type(metadata.series) == "table" and metadata.series or {}) do
+        local name = type(entry) == "table" and clean(entry.name, 200)
+        if name and #series < 20 then
+            local sequence = type(entry.sequence) == "string" and entry.sequence:match("^[%w%.%-]+$")
+                and #entry.sequence <= 20 and entry.sequence or nil
+            series[#series + 1] = { name = name, sequence = sequence }
+        end
+    end
+    if #series == 0 then series = parse_series_name(metadata.seriesName) end
+
+    local raw_chapters = {}
+    for _, chapter in ipairs(type(media.chapters) == "table" and media.chapters or {}) do
+        if type(chapter) == "table" then
+            local start = non_negative(chapter.start, 1e7)
+            if start and start < total then raw_chapters[#raw_chapters + 1] = { start = start, title = chapter.title } end
+        end
+    end
+
+    local description = type(metadata.description) == "string"
+        and metadata.description:sub(1, 4 * Client.MAX_NOTES_BYTES) or nil
+    description = description and require("feed.parser").strip_html(description)
+    description = description and Xml.valid_utf8(cap_bytes(description, Client.MAX_NOTES_BYTES))
+        :gsub("[%z\1-\8\11\12\14-\31\127]", "")
+    if description == "" then description = nil end
+
+    local book = {
+        guid = data.id,
+        feed_url = Client.feed_url(data.id),
+        title = clean(metadata.title, Client.MAX_TITLE_BYTES) or "(untitled book)",
+        author = authors[1] and table.concat(authors, ", ") or nil,
+        series = series,
+        duration = math.floor(total + 0.5),
+        size = size > 0 and math.floor(size) or nil,
+        url = tracks[1].url,
+        download_url = tracks[1].download_url,
+        tracks = #tracks > 1 and tracks or nil,
+        ext = #tracks == 1 and tracks[1].ext or nil,
+        chapter_list = require("feed.chapters").normalize(raw_chapters),
+    }
+    book.description = book_notes(book, metadata, description)
+    return book
 end
 
 -- Requests -------------------------------------------------------------------------------
@@ -394,8 +629,8 @@ function Client:logout()
     return true
 end
 
---- The podcast libraries: { podcasts = { { id, name } }, other = count of
--- libraries of other kinds }.
+--- The libraries: { podcasts = { { id, name, kind } }, books = { ... },
+-- other = count of libraries of neither kind }.
 function Client:libraries()
     local data, err, kind = self:request("GET", "/api/libraries")
     if not data then return nil, err, kind end
@@ -404,26 +639,47 @@ function Client:libraries()
     return libraries
 end
 
---- Every show in a podcast library, by title, a page at a time.
-function Client:shows(library_id)
+--- Every item in a library, by title, a page at a time, read by `parse`
+-- (which returns { [field] = list, total }), up to `limit`.
+function Client:_all_items(library_id, parse, field, limit)
     if not valid_id(library_id) then return nil, "not a library id", "not_found" end
-    local shows, page = {}, 0
-    while #shows < Client.MAX_SHOWS do
+    local out, page = {}, 0
+    while #out < limit do
         local data, err, kind = self:request("GET", string.format(
             "/api/libraries/%s/items?limit=%d&page=%d&minified=1&sort=media.metadata.title",
             library_id, Client.PAGE_SIZE, page))
         if not data then return nil, err, kind end
-        local parsed = Client.parse_shows(data)
+        local parsed = parse(data)
         if not parsed then return nil, MESSAGES.garbled, "garbled" end
-        for _, show in ipairs(parsed.shows) do
-            if #shows >= Client.MAX_SHOWS then break end
-            shows[#shows + 1] = show
+        for _, item in ipairs(parsed[field]) do
+            if #out >= limit then break end
+            out[#out + 1] = item
         end
         page = page + 1
         local results = #(type(data.results) == "table" and data.results or {})
         if results < Client.PAGE_SIZE or page * Client.PAGE_SIZE >= parsed.total then break end
     end
-    return shows
+    return out
+end
+
+--- Every show in a podcast library, by title.
+function Client:shows(library_id)
+    return self:_all_items(library_id, Client.parse_shows, "shows", Client.MAX_SHOWS)
+end
+
+--- Every book in a book library, by title (see parse_books).
+function Client:books(library_id)
+    return self:_all_items(library_id, Client.parse_books, "books", Client.MAX_BOOKS)
+end
+
+--- One book, ready to play or download (see parse_book).
+function Client:book(item_id)
+    if not valid_id(item_id) then return nil, "not a book id", "not_found" end
+    local data, err, kind = self:request("GET", "/api/items/" .. item_id .. "?expanded=1")
+    if not data then return nil, err, kind end
+    local book = Client.parse_book(data, self.account:server())
+    if not book then return nil, "this book has no audio that can be played", "garbled" end
+    return book
 end
 
 --- One show with its episodes (see parse_item).

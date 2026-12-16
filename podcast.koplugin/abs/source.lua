@@ -18,6 +18,11 @@ differs is only how its audio is fetched:
     download URL. The queue asks `headers_for` just before each download,
     and only ever gets headers for a URL on the signed-in server.
 
+A book is one such episode (its guid is the item id). A book of several
+files carries `tracks`: streaming hands the player every file's stream URL
+and a `headers_for(url)` that signs each as it opens (multitrack.lua plays
+them as one), and the queue downloads every file's download URL.
+
 The RSS side never sees any of this: subscriptions, refresh, auto-refresh
 and retention go by the subscription list, which holds no Audiobookshelf
 show. (So auto-delete leaves Audiobookshelf downloads alone; delete them
@@ -113,6 +118,21 @@ function Source:stream_item(episode, item, player)
     self:keep(client)
     if not headers then return nil, err end
     item.headers = headers
+    if type(episode.tracks) == "table" and #episode.tracks > 1 then
+        item.tracks = {}
+        for index, track in ipairs(episode.tracks) do
+            item.tracks[index] = { url = track.url, duration = track.duration }
+        end
+        -- Each file signed as it opens: the token may have been refreshed
+        -- (or may need to be) hours into the book.
+        item.headers_for = function(url)
+            local track_client = self:client()
+            local track_headers, track_err = track_client:auth_headers(url)
+            self:keep(track_client)
+            if not track_headers then return nil, track_err end
+            return track_headers
+        end
+    end
     return true
 end
 
@@ -123,6 +143,13 @@ function Source.queue_episode(episode)
     local copy = {}
     for key, value in pairs(episode) do copy[key] = value end
     copy.url = episode.download_url
+    if type(episode.tracks) == "table" then
+        copy.tracks = {}
+        for index, track in ipairs(episode.tracks) do
+            copy.tracks[index] = { url = track.download_url or track.url, duration = track.duration,
+                size = track.size, ext = track.ext }
+        end
+    end
     return copy
 end
 

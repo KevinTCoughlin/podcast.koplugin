@@ -63,6 +63,12 @@ app or a hand-edited file wrote.
              are newest first and listed once, tokens are well formed or
              absent, an address normalizes to itself and is http only on
              the local network
+  abs_books  Audiobookshelf book items and book lists, mutated and built at
+             random (files of any length or none, odd inos and extensions,
+             chapters anywhere): every file is on the server's API with its
+             download beside it, the files add up to the book's length and a
+             place maps to a file and back, chapters are in order and inside
+             the book, the queue keeps every file, names are clean
   abs_progress Audiobookshelf progress lists, and a corrupt saved queue of
              places to send, put through notes, pulls and flush results in
              any order: places are well formed and this show's, never past
@@ -1884,10 +1890,119 @@ function targets.sleep(r)
     end
 end
 
+
+-- Audiobookshelf books ---------------------------------------------------------------
+
+local BOOK_SEED = '{"id":"5fa265c2-211e-4b7e-b50f-4fc8a73ad7c2","mediaType":"book","media":{"metadata":' ..
+    '{"title":"Book One","authors":[{"id":"a1","name":"Ada Tone"}],"narrators":["Nat Reader"],' ..
+    '"series":[{"id":"s1","name":"Sine Series","sequence":"1"}],"description":"<p>A <b>test</b> book.</p>",' ..
+    '"authorName":"Ada Tone","seriesName":"Sine Series #1","publishedYear":"2026"},"duration":190,' ..
+    '"chapters":[{"id":0,"start":0,"end":90,"title":"Part 1"},{"id":1,"start":90,"end":190,"title":"Part 2"}],' ..
+    '"tracks":[{"index":1,"ino":"162638554","startOffset":0,"duration":90,"metadata":{"ext":".mp3","size":360461}},' ..
+    '{"index":2,"ino":"162638555","startOffset":90,"duration":100,"metadata":{"ext":".mp3","size":400481}}]}}'
+
+local BOOKS_SEED = '{"results":[{"id":"b1","mediaType":"book","media":{"metadata":{"title":"Book One",' ..
+    '"authorName":"Ada Tone, Bea Hum","seriesName":"Sine Series #1, Other #2.5"},"numTracks":2,"duration":190}},' ..
+    '{"id":"b2","mediaType":"book","media":{"metadata":{"title":"Book Two","authorName":"","seriesName":""},' ..
+    '"numAudioFiles":1,"duration":30}}],"total":2}'
+
+--- A book item built at random: files of any length (or none), odd inos and
+-- extensions, chapters anywhere, metadata of any type.
+local function book_reply(r)
+    if r.chance(0.3) then return mutate(r, BOOK_SEED, true) end
+    local tracks = {}
+    for index = 1, r.int(0, 30) do
+        tracks[index] = abs_object(r, { "index", "ino", "duration", "metadata", "exclude" }, function(name)
+            if name == "ino" then return r.chance(0.5) and ('"' .. r.int(1, 99) .. '"') or tostring(r.int(1, 99)) end
+            if name == "duration" then
+                return r.chance(0.8) and string.format("%.3f", r.int(1, 40000) / r.int(1, 7)) or abs_value(r, 1)
+            end
+            if name == "metadata" then
+                return '{"ext":' .. r.pick({ '".mp3"', '".m4b"', '"mp3"', '".toolongext"', '"../x"', '"."' }) ..
+                    ',"size":' .. abs_value(r, 1) .. "}"
+            end
+            if name == "exclude" then return r.chance(0.9) and "false" or "true" end
+        end)
+    end
+    local chapters = {}
+    for index = 1, r.int(0, 20) do
+        chapters[index] = abs_object(r, { "id", "start", "end", "title" }, function(name)
+            if name == "start" then return tostring(r.int(0, 100000)) end
+        end)
+    end
+    local metadata = abs_object(r, { "title", "authors", "narrators", "series", "description", "authorName",
+        "seriesName", "publishedYear" }, function(name)
+        if name == "authors" then return '[{"id":"a1","name":' .. abs_value(r, 1) .. "}]" end
+        if name == "series" then
+            return '[{"id":"s1","name":' .. abs_value(r, 1) .. ',"sequence":' .. abs_value(r, 1) .. "}]"
+        end
+        if name == "narrators" then return "[" .. abs_value(r, 1) .. "]" end
+    end)
+    return '{"id":' .. (r.chance(0.9) and '"li-1"' or abs_value(r, 1)) .. ',"mediaType":' ..
+        (r.chance(0.9) and '"book"' or abs_value(r, 1)) .. ',"media":{"metadata":' .. metadata ..
+        ',"chapters":[' .. table.concat(chapters, ",") .. '],"' .. (r.chance(0.8) and "tracks" or "audioFiles") ..
+        '":[' .. table.concat(tracks, ",") .. "]}}"
+end
+
+function targets.abs_books(r)
+    local Timeline = require("timeline")
+    local book = AbsClient.parse_book(AbsJson.decode(book_reply(r)), ABS_SERVER)
+    if book then
+        check(AbsClient.valid_id(book.guid) and book.feed_url == "abs:" .. book.guid, "bad ids")
+        check(AbsClient.is_book(book), "a book that does not read as one")
+        clean_text(book.title, AbsClient.MAX_TITLE_BYTES, "book title")
+        local prefix = ABS_SERVER .. "/api/items/" .. book.guid .. "/file/"
+        local files = book.tracks or { { url = book.url, download_url = book.download_url, duration = book.duration } }
+        check(book.tracks == nil or #book.tracks >= 2, "a book of one file with tracks")
+        for _, track in ipairs(files) do
+            check(track.url:sub(1, #prefix) == prefix and track.url:sub(#prefix + 1):match("^[%w%-_]+$"),
+                "a file URL off the API: " .. track.url)
+            check(track.download_url == track.url .. "/download", "the download URL")
+            check(finite(track.duration) and track.duration > 0, "duration " .. tostring(track.duration))
+            check(track.ext == nil or track.ext:match("^%w+$") and #track.ext <= 5, "ext " .. tostring(track.ext))
+        end
+        if book.tracks then
+            local laid = Timeline.normalize(book.tracks)
+            check(laid ~= nil, "the files do not lay out")
+            check(math.abs(Timeline.total(laid) - book.duration) <= 0.5 + 1e-9, "the length does not add up")
+            local place = r.int(0, math.floor(book.duration))
+            local index, offset = Timeline.locate(laid, place)
+            check(math.abs(Timeline.position(laid, index, offset) - math.min(place, Timeline.total(laid))) < 1e-6,
+                "a place did not come back")
+        end
+        local previous = -1
+        for _, chapter in ipairs(book.chapter_list or {}) do
+            check(chapter.start > previous and chapter.start < book.duration + 1, "chapter at " .. chapter.start)
+            previous = chapter.start
+        end
+        local queued = require("abs.source").queue_episode(book)
+        local slim = Library.slim_episode(queued)
+        check(slim ~= nil, "the queue would refuse it")
+        check((slim.tracks and #slim.tracks or 0) == (book.tracks and #book.tracks or 0), "files lost in the queue")
+        check(type(book.description) == "string" and Xml.valid_utf8(book.description) == book.description,
+            "the detail is not UTF-8")
+    end
+
+    local listed = AbsClient.parse_books(AbsJson.decode(r.chance(0.9) and mutate(r, BOOKS_SEED, true) or BOOKS_SEED))
+    if listed then
+        for _, entry in ipairs(listed.books) do
+            check(AbsClient.valid_id(entry.id), "a bad book id")
+            clean_text(entry.title, AbsClient.MAX_TITLE_BYTES, "book title")
+            for _, name in ipairs(entry.authors) do clean_text(name, 200, "author") end
+            for _, series in ipairs(entry.series) do
+                clean_text(series.name, 200, "series")
+                check(series.sequence == nil or series.sequence:match("^[%w%.%-]+$"), "sequence")
+            end
+        end
+        local groups = require("abs.books").by_series(listed.books)
+        for _, group in ipairs(groups) do require("abs.books").series_order(group.books, group.name) end
+    end
+end
+
 Fuzz.targets = targets
 
 local TARGET_ORDER = { "xml", "feed", "opml", "transcript", "chapters", "retention", "autorefresh", "queue",
-    "scrub", "speed", "sleep", "search", "abs", "abs_progress" }
+    "scrub", "speed", "sleep", "search", "abs", "abs_progress", "abs_books" }
 
 --- Runs one case. Raises on a failed property or on a slow case.
 function Fuzz.replay(target, seed, index)

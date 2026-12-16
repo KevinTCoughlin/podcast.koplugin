@@ -35,7 +35,13 @@ Live progress falls out of the polling: while a download runs, every poll
 reads the size of the file on disk, which the queue list shows.
 
 An Audiobookshelf episode (feed_url "abs:…") queues like any other, with its
-download URL on the server. Its sign-in is not saved with the queue: the run
+download URL on the server. So does an Audiobookshelf book; one of several
+files (`tracks`) downloads **a file per step**, in order, each to its own
+path (`Library:track_paths`): the files done so far are recorded
+(`tracks_done`), so a stopped run picks up at the file it was on, resuming
+that file, and each file asks for fresh headers, since a long book can
+outlast a token. The book counts as downloaded once its last file is in,
+and its row shows the bytes of the whole book. Its sign-in is not saved with the queue: the run
 asks `opts.headers_for(entry)` for the headers just before each download,
 and one that cannot get them (signed out, say) fails the attempt with that
 reason.
@@ -285,6 +291,13 @@ function Queue.download(request, fetch)
     fetch = fetch or require("net.fetch").new(request.fetch_kind, { user_agent = request.user_agent })
     local size, err = fetch:download(request.url, request.path, request.headers and { headers = request.headers })
     if err then return { size = size, error = tostring(err) } end
+    -- A book's chapters come with it; and a file of a book that is not its
+    -- last brings nothing else.
+    if request.chapter_list then
+        return { size = size, chapters_path = (require("feed.chapters").keep(request.chapter_list,
+            request.transcript_stem)) }
+    end
+    if request.audio_only then return { size = size } end
     local transcript_path
     if request.transcript then
         transcript_path = require("feed.transcript").fetch(fetch, request.transcript, request.transcript_stem)
@@ -349,20 +362,45 @@ function Queue.start(library, opts)
         end
 
         local path = library:episode_path(entry)
+        local stem = path:gsub("%.[%w]+$", "")
+        local url = entry.url
+        -- A book of several files: the first not yet done.
+        local track_paths, track_index, done_bytes
+        if entry.tracks then
+            track_paths = library:track_paths(entry)
+            local state = library:episode(entry)
+            local done = math.floor(finite(state.tracks_done) or 0)
+            done = math.max(0, math.min(#track_paths - 1, done))
+            done_bytes = 0
+            for index = 1, done do
+                local size = Fetch.file_size(track_paths[index])
+                -- One gone since: start again from there.
+                if size <= 0 then
+                    done = index - 1
+                    break
+                end
+                done_bytes = done_bytes + size
+            end
+            track_index = done + 1
+            path, url = track_paths[track_index], entry.tracks[track_index].url
+        end
+        local last_track = not track_index or track_index == #entry.tracks
         local before = Fetch.file_size(path)
         local request = {
-            url = entry.url,
+            url = url,
             path = path,
             download_dir = library.download_dir,
-            transcript = entry.transcript,
-            chapters = entry.chapters,
-            transcript_stem = path:gsub("%.[%w]+$", ""),
+            transcript = not track_index and entry.transcript or nil,
+            chapters = not track_index and entry.chapters or nil,
+            chapter_list = last_track and entry.chapter_list or nil,
+            audio_only = not last_track or nil,
+            transcript_stem = stem,
             fetch_kind = opts.fetch_kind,
             user_agent = opts.user_agent,
             headers = headers,
         }
         local fetch = opts.fetch
-        local mine = { entry = entry, path = path, bytes = before }
+        local mine = { entry = entry, path = path, bytes = (done_bytes or 0) + before }
         this.current = mine
         local job = runner(function()
             return Queue.download(request, fetch)
@@ -375,8 +413,22 @@ function Queue.start(library, opts)
                 local progressed = Fetch.file_size(path) > before
                 Queue.record_failure(library, entry, result.error, progressed)
                 this.summary.failed[#this.summary.failed + 1] = entry
+            elseif not last_track then
+                -- One file of a book in: the next, in this run, with fresh
+                -- headers.
+                local state = library:episode(entry)
+                state.tracks_done = track_index
+                state.partial_tracks = track_paths
+                this.tried[key] = nil
+                library:save()
+                return step()
             else
-                library:mark_downloaded(entry, path, tonumber(result.size) or Fetch.file_size(path))
+                local size = tonumber(result.size) or Fetch.file_size(path)
+                if track_paths then
+                    size = 0
+                    for _, track_path in ipairs(track_paths) do size = size + Fetch.file_size(track_path) end
+                end
+                library:mark_downloaded(entry, track_paths and track_paths[1] or path, size, track_paths)
                 if type(result.transcript_path) == "string" then
                     library:mark_transcript(entry, result.transcript_path)
                 end
@@ -393,7 +445,7 @@ function Queue.start(library, opts)
         end, {
             interval = Queue.POLL_INTERVAL,
             on_poll = function()
-                if this.current == mine then mine.bytes = Fetch.file_size(path) end
+                if this.current == mine then mine.bytes = (done_bytes or 0) + Fetch.file_size(path) end
                 if opts.on_progress then opts.on_progress() end
             end,
         })

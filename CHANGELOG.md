@@ -225,6 +225,47 @@
   `abs_progress_spec` against a mock server that keeps progress as
   Audiobookshelf does; `abs_progress` fuzz target; emulator steps for the
   offline queue, the background send, and the pull on opening and on Play.
+- Audiobookshelf audiobook libraries (`abs/client.lua`, `abs/books.lua`,
+  `ui/abs.lua`). Book libraries are listed beside podcast ones and open on
+  three lists from one read of the library: by title, by author, and by
+  series in series order. A book is one "episode" whose guid is its item id
+  (`Client.is_book`), so the episode list, Play, Download, the queue, now
+  playing, the speed and the sleep timer take it unchanged; its show notes
+  are its detail (author, narrator, series, length, files, description,
+  chapters). Audiobookshelf's chapters come with the book (`chapter_list`),
+  are kept beside a download, and are what now playing shows. A file
+  without a usable length, or a book longer than 1000 hours, is refused
+  rather than played with every later position wrong.
+- Books of several files play as one (`timeline.lua`, `multitrack.lua`).
+  The player's backend is wrapped once (`Listening:_new_player`): an item
+  with `tracks` opens the file holding `item.start` at the right offset,
+  moves on when a file ends (only near its end: a stream cut short is an
+  error, and the place is kept), and reports one position and length, so
+  the resume point, the scrubber, chapters, the sleep timer and progress
+  sync need no change. Seeks and ±30 s cross files; a seek into a newly
+  opened file waits until it plays, and the position says the target
+  meanwhile, so the start of a file is never saved as the place. Each file
+  asks for fresh headers as it opens (`item.headers_for`), since a book can
+  outlast a token. Everything without `tracks` goes straight through.
+- The download queue downloads a book of several files one file per step
+  (`Library:track_paths`, `tracks_done`), each with fresh headers, resuming
+  at the file it was on; the book is downloaded once every file is
+  (`Library:track_files`), Delete download removes them all, and the row
+  shows the whole book's bytes. `Library.slim_episode` keeps `tracks`,
+  `chapter_list` and a single file's `ext` (so a one-file .m4b is saved as
+  one). Retention still never touches Audiobookshelf downloads.
+- Book progress both ways at `/api/me/progress/<item id>` (no episode id;
+  the server's has a null `episodeId`): pulled for the whole library when
+  a book list opens (`Progress.fetch_books`), on opening a book and on Play,
+  sent and queued offline exactly as for podcast episodes.
+- `kopod abs` has `books`, `book`, `listen`, `fetch` and `book-progress`;
+  `libraries` lists book libraries. `abs_books_spec` (fixtures cut from
+  Audiobookshelf 2.39.0's replies for a two-file book in a series and a
+  one-file .m4b with chapters; downloads, retention, and sync conflicts and
+  offline queueing for a book), `timeline_spec` (the place ↔ file mapping,
+  with a seeded property test over random file lengths, and the wrapper
+  against a scripted mpv-like backend), an `abs_books` fuzz target, and
+  emulator steps behind `PODCAST_SMOKE_ABS_BOOKS_URL`.
 - `Fetch:download` takes `opts.headers`, kept off curl's command line, with
   redirects off when there are any.
 - `koaudio` (changed here first; see "Not yet"): `item.headers` on the mpv
@@ -350,4 +391,8 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
   shoutkit.koplugin before the next `just vendor-koaudio`: the mpv
   backend's `item.headers` (with `Util.write_private`), and the
   `Util.runtime_dir` fix.
-- Audiobookshelf: audiobook libraries are not browsed; podcasts only.
+- Audiobookshelf books: no cover art; no ebooks; a book's files must each
+  have a length on the server; seeking into another file while paused
+  starts it playing; the move from one file to the next has a short gap
+  (the backend restarts), and mpv only learns a file has ended up to a few
+  seconds late when now playing is closed (the background tick is 5 s).
