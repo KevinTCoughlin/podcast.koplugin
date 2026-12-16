@@ -118,6 +118,8 @@ function Library:load()
     self.data.new_episodes = type(data.new_episodes) == "table" and data.new_episodes or nil
     -- Checked entry by entry when it is read (queue.lua).
     self.data.queue = type(data.queue) == "table" and data.queue or nil
+    -- The same, for up next (upnext.lua).
+    self.data.up_next = type(data.up_next) == "table" and data.up_next or nil
     -- Audiobookshelf places still to send; checked when read (abs/progress.lua).
     self.data.abs_progress = type(data.abs_progress) == "table" and data.abs_progress or nil
     return true

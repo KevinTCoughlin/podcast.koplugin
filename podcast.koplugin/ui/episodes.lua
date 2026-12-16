@@ -30,7 +30,6 @@ local NetworkMgr = require("ui/network/manager")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local Screen = require("device").screen
-local logger = require("logger")
 local _ = require("gettext")
 
 local DateTime = require("feed.datetime")
@@ -38,8 +37,10 @@ local FeedCache = require("net.feedcache")
 local Fetch = require("net.fetch")
 local NowPlaying = require("ui/nowplaying")
 local Parser = require("feed.parser")
+local Playback = require("playback")
 local Queue = require("queue")
 local TranscriptView = require("ui/transcript")
+local UpNext = require("upnext")
 
 local Episodes = {}
 Episodes.__index = Episodes
@@ -103,6 +104,8 @@ function Episodes:_describe(episode)
             parts[#parts + 1] = _("at ") .. (DateTime.format_duration(position) or "0:00")
         end
     end
+    local up_next = UpNext.find(self.library, episode)
+    if up_next then parts[#parts + 1] = string.format(_("up next %d"), up_next) end
     local progress = Queue.progress()
     if self.library:is_downloaded(episode) then
         parts[#parts + 1] = _("downloaded")
@@ -361,79 +364,20 @@ function Episodes:_play(episode, resume, checked)
         return self.before_play(episode, function() self:_play(episode, resume, true) end)
     end
     local player = self.get_player()
-    if not player:is_usable() then
-        UIManager:show(InfoMessage:new{
-            text = _("No audio backend on this device.\n\n") .. player:unavailable_reason(),
-        })
-        return
-    end
-
-    local state = self.library:episode(episode)
-    local downloaded = state.path and Fetch.file_size(state.path) > 0
-    -- A book of several files is downloaded when every file is.
-    local files = type(episode.tracks) == "table" and self.library:track_files(episode)
-    if type(episode.tracks) == "table" then
-        downloaded = files and #files == #episode.tracks or false
-    end
-
-    -- Streaming is the fallback, not the default: downloading once and playing
-    -- with the radio off is the whole reason to use a podcast client on an
-    -- e-reader rather than a phone.
-    local source = downloaded and state.path or episode.url
-    if not downloaded then
-        if not NetworkMgr:isConnected() then
-            show_error(_("Not downloaded, and no connection to stream it."))
-            return
-        end
-    end
-    local item = { url = source, title = episode.title, kind = "file" }
-    if downloaded and files then
-        -- Played as one (multitrack.lua).
-        item.tracks = {}
-        for index, path in ipairs(files) do
-            item.tracks[index] = { url = path, duration = episode.tracks[index].duration }
-        end
-    end
-    if not downloaded and self.source then
-        -- The sign-in an Audiobookshelf stream needs, as request headers.
-        local ok, why = self.source:stream_item(episode, item, player)
-        if not ok then
-            show_error(_("Could not play this episode.\n\n") .. tostring(why))
-            return
-        end
-    end
-
-    -- The show's own speed, else the default; started at it, so the first
-    -- second is not at 1x. Where the backend has no speed this is a no-op.
-    if player:capabilities().speed then
-        player:set_speed(self.library:speed_for(episode.feed_url))
-    end
-
-    local start_at = resume and self.library:position(episode) or 0
-    -- A book of several files opens at the right file and place itself.
-    if item.tracks then item.start = start_at end
-
-    local ok, err = player:play(item)
+    local ok, why, detail = Playback.start{
+        library = self.library,
+        player = player,
+        episode = episode,
+        resume = resume,
+        source = self.source,
+        online = NetworkMgr:isConnected(),
+        schedule = function(seconds, fn) UIManager:scheduleIn(seconds, fn) end,
+    }
     if not ok then
-        show_error(_("Could not play this episode.\n\n") .. tostring(err))
+        local text = Playback.message(why, detail, _)
+        -- No backend is not going away: that one stays until dismissed.
+        if why == "backend" then UIManager:show(InfoMessage:new{ text = text }) else show_error(text) end
         return
-    end
-
-    if start_at > 5 and not item.tracks and player.backend.seek_to then
-        -- Seeking before the backend has opened the file is dropped, so wait
-        -- for it to report that it is actually playing.
-        local attempts = 0
-        local function seek_when_ready()
-            attempts = attempts + 1
-            if player:tick() == "playing" then
-                player.backend:seek_to(start_at)
-            elseif attempts < 15 then
-                UIManager:scheduleIn(1, seek_when_ready)
-            else
-                logger.dbg("Podcasts: gave up waiting to seek to", start_at)
-            end
-        end
-        UIManager:scheduleIn(1, seek_when_ready)
     end
 
     if self.on_play then self.on_play(episode) end
@@ -504,6 +448,67 @@ function Episodes:_download_row(episode, feed, downloaded, close)
     }
 end
 
+--- Puts `episode` in up next: first with `first`, else last. Says so in a
+-- message that goes by itself, and marks the row.
+function Episodes:_queue_next(episode, feed, first)
+    local ok, why
+    if first then
+        ok, why = UpNext.play_next(self.library, episode)
+    else
+        ok, why = UpNext.add(self.library, episode)
+    end
+    if not ok and why ~= "queued" then
+        show_error(why == "full"
+            and string.format(_("Up next is full: it holds %d episodes."), UpNext.MAX_ENTRIES)
+            or _("This episode cannot go in up next."))
+        return false
+    end
+    self.library:save()
+    UIManager:show(InfoMessage:new{
+        text = first and _("Plays next.") or string.format(_("Up next: %d of %d."),
+            UpNext.find(self.library, episode) or 0, UpNext.count(self.library)),
+        timeout = 2,
+    })
+    if feed then self:_refresh_list(feed, episode.guid) end
+    return true
+end
+
+--- The up next row of an episode's actions: "Play next", and "Add to up
+-- next" or, once it is there, "Remove from up next".
+function Episodes:_up_next_row(episode, feed, close)
+    local index = UpNext.find(self.library, episode)
+    local row = {
+        {
+            text = _("Play next"),
+            enabled = index ~= 1,
+            callback = function()
+                close()
+                self:_queue_next(episode, feed, true)
+            end,
+        },
+    }
+    if index then
+        row[2] = {
+            text = _("Remove from up next"),
+            callback = function()
+                close()
+                UpNext.remove_episode(self.library, episode)
+                self.library:save()
+                if feed then self:_refresh_list(feed, episode.guid) end
+            end,
+        }
+    else
+        row[2] = {
+            text = _("Add to up next"),
+            callback = function()
+                close()
+                self:_queue_next(episode, feed, false)
+            end,
+        }
+    end
+    return row
+end
+
 function Episodes:_show_actions(episode, feed)
     local downloaded = self.library:is_downloaded(episode)
     local position = self.library:position(episode)
@@ -527,6 +532,7 @@ function Episodes:_show_actions(episode, feed)
             },
         },
         self:_download_row(episode, feed, downloaded, close),
+        self:_up_next_row(episode, feed, close),
         {
             {
                 text = played and _("Mark unplayed") or _("Mark played"),
@@ -621,6 +627,7 @@ function Episodes:_show_actions(episode, feed)
         buttons = buttons,
     }
     UIManager:show(dialog)
+    return dialog
 end
 
 return Episodes

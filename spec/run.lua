@@ -36,6 +36,7 @@ local specs = {
     "retention_spec",
     "autorefresh_spec",
     "queue_spec",
+    "upnext_spec",
     "fetch_spec",
     "feedcache_spec",
     "directory_spec",

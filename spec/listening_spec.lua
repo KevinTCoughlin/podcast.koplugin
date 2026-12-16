@@ -106,7 +106,8 @@ local STUBS = {
     ["ui/queue"] = {},
     ["ui/search"] = {},
     ["ui/abs"] = {},
-    ["device"] = { screen = { scaleBySize = function(_, n) return n end, getWidth = function() return 600 end } },
+    ["device"] = { screen = { scaleBySize = function(_, n) return n end, getWidth = function() return 600 end,
+        getHeight = function() return 800 end } },
     ["logger"] = { dbg = function() end, warn = function() end, info = function() end },
     ["gettext"] = function(text) return text end,
     ["ui/widget/container/widgetcontainer"] = {
@@ -585,6 +586,310 @@ describe("The sleep timer across screens", function()
         player.backend.capabilities = { pause = true, seek = true, volume = false }
         local chooser = listening.now_playing:_choose_sleep()
         assert_.contains(chooser.title, "cannot fade the volume")
+        listening:stop()
+    end)
+end)
+
+describe("Up next across screens", function()
+    local UpNext = require("upnext")
+    local SHOW = "http://x.example/feed.xml"
+
+    local function queued(number, length)
+        return { guid = "n-" .. number, feed_url = SHOW, title = "Next " .. number,
+            url = "http://x.example/n" .. number .. ".mp3", duration = length or 30 }
+    end
+
+    --- moving_backend, ending each file at the length `lengths` gives its URL
+    -- the way mpv does (an `error` with no message), and reporting that
+    -- length. Records what opened and when, and when each file ran out.
+    local function episode_backend(lengths)
+        local backend = moving_backend()
+        local play, poll = backend.play, backend.poll
+        backend.opened, backend.opened_at, backend.ended_at = {}, {}, {}
+        function backend:play(item, opts)
+            self.length = lengths[item.url]
+            self.opened[#self.opened + 1] = item.url
+            self.opened_at[#self.opened_at + 1] = clock.now
+            return play(self, item, opts)
+        end
+        function backend:poll()
+            local status = poll(self)
+            if self.fail_with and self.running then
+                self.running = false
+                return { state = "error", error = self.fail_with }
+            end
+            if self.running and self.length and self.position >= self.length then
+                self.ended_at[#self.ended_at + 1] = clock.now - (self.position - self.length) / (self.speed or 1)
+                self.running = false
+            end
+            if not self.running and self.length then return { state = "error", error = "" } end
+            if status and self.length then status.duration = tostring(self.length) end
+            return status
+        end
+        return backend
+    end
+
+    -- No length in the feed: the library counts the last minute of a known
+    -- length as played, which would hide whether the end did.
+    local FIRST = { guid = "first", feed_url = SHOW, title = "First", url = "http://x.example/first.mp3" }
+
+    --- A fresh process playing FIRST (40 s) with `count` episodes of 30 s up
+    -- next. Returns the owner, library, plugin instance and backend.
+    local function setup(count, opts)
+        opts = opts or {}
+        local listening, library = fresh_process()
+        local lengths = { [FIRST.url] = 40 }
+        for number = 1, count do
+            local item = queued(number)
+            lengths[item.url] = 30
+            UpNext.add(library, item, number)
+        end
+        for key, value in pairs(opts.lengths or {}) do lengths[key] = value end
+        local backend = episode_backend(lengths)
+        listening._new_player = function()
+            return MultiTrack.install(Player.new{ backend_instance = backend })
+        end
+        listening.is_online = function() return opts.offline ~= true end
+        local fm = instance("filemanager")
+        play(fm, FIRST)
+        return listening, library, fm, backend
+    end
+
+    local function shown(kind, text)
+        for index = #UI.shown, 1, -1 do
+            local widget = UI.shown[index]
+            if widget.kind == kind and (widget.text or widget.title or ""):find(text, 1, true) then return widget end
+        end
+    end
+
+    it("starts the next one within a moment of the end, with Now playing closed, leaving the page alone", function()
+        local listening, library, _fm, backend = setup(2)
+        listening.now_playing:close()
+        local dialogs = #UI.shown
+        UI.advance(45)
+        assert_.deep_equal({ FIRST.url, queued(1).url }, backend.opened)
+        local gap = backend.opened_at[2] - backend.ended_at[1]
+        assert_.truthy(gap >= 0 and gap <= 0.5, string.format("the next opened %.2f s after the end", gap))
+        assert_.truthy(library:is_played(FIRST), "the episode that ended is not marked played")
+        assert_.equal("n-1", listening.episode.guid)
+        assert_.equal("n-2", UpNext.entries(library)[1].guid)
+        assert_.equal(1, UpNext.count(library))
+        assert_.nil_(listening.now_playing, "opened Now playing over the book")
+        assert_.truthy(shown("InfoMessage", "Up next: Next 1"), "nothing said what started")
+        assert_.nil_(shown("InfoMessage", "Playback stopped"), "the end was reported as an error")
+        assert_.truthy(#UI.shown <= dialogs + 1, "more than one thing shown for the advance")
+        -- Saved: a restart knows it.
+        local saved = Library.new{ path = library.path, download_dir = library.download_dir }
+        assert_.truthy(saved:is_played(FIRST))
+        assert_.equal(1, UpNext.count(saved))
+
+        UI.advance(35)
+        assert_.equal("n-2", listening.episode.guid)
+        assert_.equal(0, UpNext.count(library))
+        UI.advance(35)
+        assert_.falsy(listening:is_active(), "played on past the end of up next")
+        assert_.truthy(library:is_played(queued(2)))
+        assert_.len(3, backend.opened)
+        assert_.equal(0, UI:count(listening._background))
+    end)
+
+    it("opens Now playing again for the next one when it was open, without an error", function()
+        local listening, _library, _fm, backend = setup(1)
+        assert_.truthy(listening.now_playing)
+        assert_.contains(UI:last("ButtonDialog").title, "Up next: Next 1")
+        UI.advance(45)
+        assert_.len(2, backend.opened)
+        assert_.truthy(listening.now_playing and listening.now_playing.dialog, "Now playing did not reopen")
+        assert_.equal("n-1", listening.now_playing.episode.guid)
+        assert_.nil_(shown("InfoMessage", "Playback stopped"), "the end was reported as an error")
+        listening:stop()
+    end)
+
+    it("does not advance on a stop by hand, or on an error", function()
+        local listening, library, fm, backend = setup(2)
+        UI.advance(10)
+        entry(fm, "Stop playback").callback()
+        UI.advance(60)
+        assert_.len(1, backend.opened)
+        assert_.equal(2, UpNext.count(library))
+        assert_.falsy(library:is_played(FIRST))
+
+        listening, library, fm, backend = setup(2)
+        UI.advance(10)
+        backend.fail_with = "HTTP 404"
+        UI.advance(60)
+        assert_.len(1, backend.opened, "advanced past an error")
+        assert_.equal(2, UpNext.count(library))
+        assert_.falsy(library:is_played(FIRST))
+    end)
+
+    it("does not start the next one when stopped between the end and its start", function()
+        local listening, library, _fm, backend = setup(1)
+        listening.now_playing:close()
+        -- Up to the end, and the tick that sees it, but not the start after.
+        backend.position = 39.5
+        listening.player:tick()
+        backend.position = 40
+        listening.player:tick()
+        assert_.truthy(listening._advance, "the end did not schedule the next one")
+        listening:stop()
+        UI.advance(5)
+        assert_.len(1, backend.opened)
+        assert_.equal(1, UpNext.count(library))
+    end)
+
+    it("does not advance on a stream that drops before the end", function()
+        local listening, library, _fm, backend = setup(1, { lengths = { [FIRST.url] = 400 } })
+        listening.now_playing:close()
+        UI.advance(100)
+        backend.length = backend.position + 1
+        UI.advance(10)
+        assert_.len(1, backend.opened)
+        assert_.equal(1, UpNext.count(library))
+        assert_.falsy(library:is_played(FIRST))
+    end)
+
+    for _, order in ipairs({ "the timer first", "the episode's end first" }) do
+        it("holds the end for a sleep timer set to it, " .. order, function()
+            local listening, library, _fm, backend = setup(2)
+            listening.now_playing:close()
+            -- Aimed past the file's real end, the file runs out first.
+            local aim = order == "the timer first" and 36 or 46
+            assert_.truthy(listening:set_sleep("episode", { duration = aim }))
+            UI.advance(60)
+            assert_.len(1, backend.opened, "the queue went on past an end-of-episode timer")
+            assert_.equal(2, UpNext.count(library))
+            assert_.falsy(listening:is_active())
+            assert_.falsy(listening.sleep:is_active())
+            -- The next end that is not held goes on as usual.
+            play(instance("filemanager"), FIRST)
+            listening.now_playing:close()
+            UI.advance(45)
+            assert_.len(3, backend.opened)
+            listening:stop()
+        end)
+    end
+
+    it("keeps a timer of minutes running into the next episode", function()
+        local listening, _library, _fm, backend = setup(2)
+        listening.now_playing:close()
+        assert_.truthy(listening:set_sleep(1))
+        UI.advance(45)
+        assert_.len(2, backend.opened)
+        assert_.equal("minutes", listening.sleep.mode)
+        UI.advance(20)
+        assert_.falsy(listening:is_active(), "the timer did not stop the next episode")
+        assert_.len(2, backend.opened)
+    end)
+
+    it("offline, skips what is not downloaded and leaves it up next", function()
+        local listening, library, _fm, backend = setup(3, { offline = true })
+        local dir = library.path:match("^(.*)/")
+        local path = dir .. "/n2.mp3"
+        local handle = assert(io.open(path, "wb"))
+        handle:write("audio")
+        handle:close()
+        library:mark_downloaded(queued(2), path, 5)
+        backend.opened = {}
+        local lengths_play = backend.play
+        function backend:play(item, opts)
+            if item.url == path then self.length = 30 end
+            return lengths_play(self, item, opts)
+        end
+        listening.now_playing:close()
+        UI.advance(45)
+        assert_.equal(path, backend.opened[2] or backend.opened[1])
+        assert_.equal("n-2", listening.episode.guid)
+        local left = {}
+        for index, item in ipairs(UpNext.entries(library)) do left[index] = item.guid end
+        assert_.equal("n-1 n-3", table.concat(left, " "))
+        listening:stop()
+    end)
+
+    it("offline with nothing downloaded, says so and keeps the list", function()
+        local listening, library = setup(2, { offline = true })
+        listening.now_playing:close()
+        UI.advance(45)
+        assert_.falsy(listening:is_active())
+        assert_.equal(2, UpNext.count(library))
+        assert_.truthy(shown("InfoMessage", "nothing downloaded"), "did not say why nothing played")
+        assert_.truthy(library:is_played(FIRST))
+    end)
+
+    it("resumes the next one from its saved place", function()
+        local listening, library, _fm, backend = setup(1, { lengths = { [queued(1).url] = 300 } })
+        library:set_position(queued(1), 120)
+        listening.now_playing:close()
+        UI.advance(45)
+        UI.advance(3)
+        assert_.equal("n-1", listening.episode.guid)
+        assert_.truthy(backend.position >= 120, "started at " .. backend.position)
+        listening:stop()
+    end)
+
+    it("takes an episode started by hand out of up next", function()
+        local listening, library, fm = setup(3)
+        play(fm, queued(2))
+        local left = {}
+        for index, item in ipairs(UpNext.entries(library)) do left[index] = item.guid end
+        assert_.equal("n-1 n-3", table.concat(left, " "))
+        listening:stop()
+    end)
+
+    it("skips to the next from Now playing, keeping this one's place unplayed", function()
+        local listening, library, _fm, backend = setup(2, { lengths = { [FIRST.url] = 400 } })
+        UI.advance(20)
+        local skip = button(UI:last("ButtonDialog"), "Up next »")
+        assert_.truthy(skip, "no Up next » on Now playing")
+        skip.callback()
+        assert_.equal("n-1", listening.episode.guid)
+        assert_.len(2, backend.opened)
+        assert_.falsy(library:is_played(FIRST))
+        local position = library:position(FIRST)
+        assert_.truthy(position >= 18 and position <= 21, "kept " .. position)
+        assert_.truthy(listening.now_playing and listening.now_playing.dialog, "Now playing did not follow")
+        assert_.equal(1, UpNext.count(library))
+        -- Nothing after the last: no button.
+        skip = button(UI:last("ButtonDialog"), "Up next »")
+        assert_.truthy(skip)
+        skip.callback()
+        assert_.falsy(button(UI:last("ButtonDialog"), "Up next »"), "Up next » with nothing up next")
+        listening:stop()
+    end)
+
+    it("lists up next from the menu: play now, reorder, remove and clear", function()
+        local Menu = package.loaded["ui/widget/menu"]
+        Menu.switchItemTable = function(self, title, items) self.title, self.item_table = title, items end
+        local listening, library, fm, backend = setup(3, { lengths = { [FIRST.url] = 400 } })
+        -- Every instance shares the owner's library on a device; this spec
+        -- makes a fresh owner per test.
+        fm.library = library
+        local view = fm:_show_up_next()
+        assert_.truthy(view and view.menu, "no up next list")
+        local rows = view.menu.item_table
+        assert_.equal("Clear up next", rows[1].text)
+        assert_.equal("1. Next 1", rows[2].text)
+        assert_.contains(rows[2].help_text, "streams")
+        local dialog = view:_show_actions(rows[4].entry)
+        button(dialog, "Move to top").callback()
+        assert_.equal("3. Next 2", view.menu.item_table[4].text)
+        assert_.equal("n-3", UpNext.entries(library)[1].guid)
+        dialog = view:_show_actions(view.menu.item_table[3].entry)
+        button(dialog, "Remove from up next").callback()
+        assert_.equal(2, UpNext.count(Library.new{ path = library.path, download_dir = library.download_dir }))
+        dialog = view:_show_actions(view.menu.item_table[3].entry)
+        button(dialog, "Play now").callback()
+        assert_.equal("n-2", listening.episode.guid)
+        assert_.equal(FIRST.url, backend.opened[1])
+        assert_.equal(1, UpNext.count(library))
+        UpNext.add(library, queued(4))
+        view = fm:_show_up_next()
+        view.menu.item_table[1].action()
+        UI:last("ConfirmBox").ok_callback()
+        assert_.equal(0, UpNext.count(library))
+        assert_.nil_(view.menu, "the list stayed open with nothing in it")
+        assert_.nil_(fm:_show_up_next(), "an empty list opened")
+        assert_.truthy(shown("InfoMessage", "Nothing is up next"))
         listening:stop()
     end)
 end)

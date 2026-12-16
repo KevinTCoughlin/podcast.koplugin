@@ -152,6 +152,21 @@ can change the volume as it plays (mpv); on GStreamer it just stops, and the
 chooser says so. When it fires, your place is saved and playback stops, with
 the book still open; **Stop** cancels it.
 
+**Up next**: an episode's actions offer **Play next** and **Add to up
+next** (then **Remove from up next**), for any show, Audiobookshelf ones and
+books included, and the row says "up next 2". When the episode playing runs
+to its end it is marked played and the first one up next starts from its
+place. With the book open and now playing closed, nothing covers the page: a
+small notification names the episode, and it starts within a moment of the
+last one ending. With now playing open, it opens again for the next one.
+Offline, it skips to the first episode that is downloaded, and those it
+skipped stay where they are. A stop never moves on, and nor does a sleep
+timer set to the end of the chapter or episode; a timer of minutes runs on
+into the next episode. Now playing names what is next and has **Up next »**
+to skip to it now, keeping this one's place. Tools → Podcasts → **Up next**
+lists them, to play now, reorder or remove, or clear. Up to 50, kept in the
+library file.
+
 ```console
 $ bin/kopod speed 1 1.5            # remember 1.5× for show 1
 $ bin/kopod speed --default 1.2
@@ -319,6 +334,7 @@ podcast.koplugin/
     scrubber.lua       the tap-to-seek bar on now playing
     transcript.lua     the transcript in KOReader's TextViewer
     queue.lua          the download queue, with live progress
+    upnext.lua         up next: play now, reorder, remove, clear
   feed/
     xml.lua          pull parser: events, not a tree
     parser.lua       RSS 2.0 + Atom -> channel + episodes with audio
@@ -345,6 +361,8 @@ podcast.koplugin/
   retention.lua      auto-delete: keep the latest N, delete played after D days
   autorefresh.lua    refresh on NetworkConnected; what is new since last time
   queue.lua          download queue: saved, reordered, run one at a time
+  upnext.lua         up next: what plays when an episode ends; did it end
+  playback.lua       starting an episode: download or stream, speed, place
   scrub.lua          where a tap on the scrubber lands; typed "go to" times
   speed.lua          playback rates, per-show and default; media vs wall time
   sleeptimer.lua     the sleep timer: wall minutes, chapter or episode end
@@ -389,7 +407,7 @@ what they actually get.
 Needs `luajit` and `mpv`. No luarocks, no KOReader checkout.
 
 ```sh
-just test              # 497 unit tests, dependency-free runner
+just test              # 584 unit tests, dependency-free runner
 just check             # syntax-check every Lua file
 just fuzz              # seeded fuzzing of the parsers (spec/fuzz.lua)
 just emulator-smoke    # real KOReader: widget checks, then file manager <-> book switches
@@ -407,8 +425,9 @@ download folder, and deletes no more than the cap needs, auto-refresh keeps to i
 cap and never lists an episode twice, the scrubber only ever seeks inside the
 episode and snaps only onto a nearby chapter start, a directory search gives
 only clean http(s) feeds once each, a saved queue reads back well formed
-and unchanged, an intact ID3 tag gives back exactly the chapters it was
-built with, a typed or saved playback speed is always a 0.05 step between
+and unchanged, and so does up next, which counts as an episode's end only
+playback that stopped on its own within a minute of a known length, an
+intact ID3 tag gives back exactly the chapters it was built with, a typed or saved playback speed is always a 0.05 step between
 0.8× and 2× whatever the library file holds, and a poll loop at random speeds
 never saves a junk position or falls more than 15 s of the episode behind,
 a sleep timer counts only time played and fires exactly when it runs out or
