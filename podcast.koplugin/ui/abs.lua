@@ -72,8 +72,9 @@ function AbsView.new(opts)
     }, AbsView)
 end
 
+--- An error can quote the address that failed: shown without its token.
 local function show_error(message)
-    UIManager:show(InfoMessage:new{ text = tostring(message), timeout = 6 })
+    UIManager:show(InfoMessage:new{ text = require("feed.url").redact_text(tostring(message)), timeout = 6 })
 end
 
 AbsView.TITLE = _("Audiobookshelf")

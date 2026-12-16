@@ -43,8 +43,9 @@ function Subscriptions.new(opts)
     }, Subscriptions)
 end
 
+--- An error can quote the address that failed: shown without its token.
 local function show_error(message)
-    UIManager:show(InfoMessage:new{ text = tostring(message), timeout = 5 })
+    UIManager:show(InfoMessage:new{ text = require("feed.url").redact_text(tostring(message)), timeout = 5 })
 end
 
 function Subscriptions:_close_menu()
@@ -128,7 +129,8 @@ end
 function Subscriptions:_show_actions(subscription)
     local dialog
     dialog = ButtonDialog:new{
-        title = subscription.title .. "\n" .. subscription.url,
+        -- The address without a private feed's token or password.
+        title = subscription.title .. "\n" .. require("feed.url").redact(subscription.url),
         title_align = "center",
         buttons = {
             {

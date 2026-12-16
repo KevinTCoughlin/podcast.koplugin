@@ -126,4 +126,47 @@ function Url.resolve(base, reference)
         .. (r_fragment and ("#" .. r_fragment) or "")
 end
 
+--- A path segment that reads like a credential rather than a name: twenty or
+-- more letters, digits and underscores, with at least one of each of the
+-- first two. Dated slugs such as `2026-12-episode-title` have separators and
+-- are kept.
+local function secret_segment(stem)
+    return #stem >= 20 and not stem:find("[^%w_]") and stem:find("%d") ~= nil and stem:find("%a") ~= nil
+end
+
+local function uuid_segment(stem)
+    return stem:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+end
+
+local ELLIPSIS = "\226\128\166"
+
+local function redact_segment(segment)
+    local stem, extension = segment:match("^(.-)(%.%w%w?%w?%w?%w?)$")
+    if not stem then stem, extension = segment, "" end
+    if secret_segment(stem) or uuid_segment(stem) then return ELLIPSIS .. extension end
+    return segment
+end
+
+--- An address as it may be shown or logged: no user or password, no query
+-- string (`?token=`, `?auth=`), no fragment, and no path segment that looks
+-- like a key or a UUID. What is left still says which host and which file.
+-- The same scheme as podr's `redactUrl`. Anything that is not an http(s)
+-- address (a guid, an `abs:` id) is returned as it is.
+function Url.redact(value)
+    if type(value) ~= "string" or not value:lower():match("^https?://") then return value end
+    local scheme, authority, path, query = Url.split(value)
+    local host = (authority or ""):match("([^@]*)$"):lower()
+    local segments = {}
+    for segment in (path .. "/"):gmatch("([^/]*)/") do segments[#segments + 1] = redact_segment(segment) end
+    return scheme:lower() .. "://" .. host .. table.concat(segments, "/")
+        .. ((query and query ~= "") and ("?" .. ELLIPSIS) or "")
+end
+
+--- `text` with every http(s) address in it redacted (see Url.redact): for an
+-- error message, which can quote the address that failed.
+function Url.redact_text(text)
+    if type(text) ~= "string" then return text end
+    return (text:gsub("[Hh][Tt][Tt][Pp][Ss]?://[^%s\"'<>]+", Url.redact))
+end
+
 return Url

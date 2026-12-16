@@ -469,6 +469,26 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
   playing can first end, then every 0.25 s until it has (`MultiTrack:next_wake`).
   Measured against Audiobookshelf 2.39.0 with mpv: from 3.56 s on average
   (4.74 s at worst) to 0.32 s (0.43 s) with now playing closed.
+- Sibling sweep of podr#233/#234:
+  - Private feeds' credentials stay off the screen: a token, password or
+    key-like path segment in a feed or episode address (`?token=`,
+    `user:pass@`, a UUID) is redacted, as podr's `redactUrl` does, in the
+    show's long-press dialog, every error message (including GStreamer's,
+    which quotes the tail of its log), the queue's saved last error and the
+    log. A show subscribed with no title (an OPML entry without one) no
+    longer stores its full address a second time as its title.
+  - A player that hangs without an error (a host that takes the connection
+    and sends nothing) is stopped after 90 s of opening or buffering with the
+    position standing still; the place is kept and a message says so.
+  - One row per show: an address that differs only in host case, a default
+    port, a fragment or http/https is the show already subscribed, and a
+    library file that lists a show twice reads as one.
+  - Durations are plain seconds or an `[HH:]MM:SS` clock: "1:75:00", "1::2",
+    ":30" and fractions before the last part are no longer lengths. Dates
+    need a real day: Feb 30 and Apr 31 no longer roll into the next month.
+  - A show's own speed follows a redirect made while an episode of it plays,
+    and survives the show merging into one already subscribed at the new
+    address.
 
 ### Not yet
 - Only the mpv audio backend exists, so playback does not work on any e-reader.

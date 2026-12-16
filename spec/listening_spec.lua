@@ -192,6 +192,7 @@ local function fresh_process()
     local library = fresh_library()
     local listening = Listening.shared{ library = library }
     listening.sleep = SleepTimer.new{ clock = function() return clock.now end }
+    listening.clock = function() return clock.now end
     listening.built = 0
     listening._new_player = function()
         listening.built = listening.built + 1
@@ -966,5 +967,81 @@ describe("Telling Audiobookshelf where playback stopped", function()
         UI.advance(5)
         assert_.truthy(listening:is_active())
         listening:stop()
+    end)
+end)
+
+describe("A player that hangs without an error", function()
+    local PRIVATE = "https://cdn.example.com/1.mp3?token=S3cr3tT0k3nAbCdEfGhIjKlMn0p"
+
+    --- A fresh process whose player's backend reports `status(backend)` at
+    -- every poll (nil: nothing written yet, the process still running).
+    local function hanging(status)
+        local listening, library = fresh_process()
+        listening._new_player = function()
+            local backend = NullBackend.new{}
+            function backend:poll() return status(self) end
+            return Player.new{ backend_instance = backend }
+        end
+        local fm = instance("filemanager")
+        local episode = { guid = "g-stall", feed_url = EPISODE.feed_url, title = "Stalls", url = PRIVATE,
+            duration = 1800 }
+        local player = play(fm, episode)
+        return listening, player, library, episode
+    end
+
+    it("says so once an episode has not started after STALL_SECONDS, and stops it", function()
+        local listening, player = hanging(function() return nil end)
+        assert_.equal("opening", player.state)
+        UI.advance(Listening.STALL_SECONDS - 5)
+        assert_.truthy(listening:is_active(), "gave up early")
+        UI.advance(15)
+        assert_.falsy(listening:is_active(), "still waiting on a player that never started")
+        assert_.falsy(player.backend.running, "the hung backend was left running")
+        local message = UI:last("InfoMessage")
+        assert_.truthy(message, "nothing told the listener")
+        assert_.contains(message.text, "Playback stopped")
+        assert_.falsy(message.text:find("S3cr3t", 1, true), message.text)
+        assert_.falsy(listening.now_playing, "now playing stayed open on a dead player")
+    end)
+
+    it("stops a stream that stalls mid-episode, keeping the place", function()
+        local stalled_at = 30
+        local listening, player, library, episode = hanging(function(backend)
+            if not backend.running then return { state = "stopped" } end
+            if clock.now < stalled_at then
+                return { state = "playing", elapsed = tostring(clock.now), duration = "1800" }
+            end
+            return { state = "buffering", elapsed = tostring(stalled_at), duration = "1800" }
+        end)
+        UI.advance(stalled_at + Listening.STALL_SECONDS + 10)
+        assert_.falsy(listening:is_active())
+        assert_.equal("stopped", player.state)
+        assert_.contains(UI:last("InfoMessage").text, "Playback stopped")
+        assert_.truthy(math.abs(library:position(episode) - stalled_at) <= 5,
+            "place " .. tostring(library:position(episode)))
+    end)
+
+    it("waits on buffering that is still getting somewhere, and never on a pause", function()
+        local listening, player = hanging(function(backend)
+            if not backend.running then return { state = "stopped" } end
+            -- Slow, but moving: a second of audio every few seconds.
+            return { state = "buffering", elapsed = tostring(math.floor(clock.now / 4)), duration = "1800" }
+        end)
+        UI.advance(Listening.STALL_SECONDS * 3)
+        assert_.truthy(listening:is_active(), "a slow link was taken for a hung player")
+        listening:stop()
+
+        local paused_listening, paused_player = hanging(function(backend)
+            if not backend.running then return { state = "stopped" } end
+            return { state = backend.paused and "paused" or "playing", elapsed = "10", duration = "1800" }
+        end)
+        function paused_player.backend:pause() self.paused = true; return true end
+        paused_player:tick()
+        assert_.truthy(paused_player:pause())
+        UI.advance(Listening.STALL_SECONDS * 3)
+        assert_.truthy(paused_listening:is_active(), "a pause was taken for a stall")
+        assert_.equal("paused", paused_player.state)
+        paused_listening:stop()
+        assert_.truthy(player)
     end)
 end)

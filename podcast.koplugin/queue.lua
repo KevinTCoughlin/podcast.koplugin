@@ -48,6 +48,7 @@ reason.
 ]]
 
 local Library = require("library")
+local Url = require("feed.url")
 
 local Queue = {}
 
@@ -76,7 +77,7 @@ function Queue.entry(raw)
     entry.added_at = finite(raw.added_at) or 0
     if type(raw.last_error) == "string" and raw.last_error ~= "" then
         local Xml = require("feed.xml")
-        local text = Xml.valid_utf8(raw.last_error:sub(1, Queue.MAX_ERROR_BYTES)):gsub("%c", " ")
+        local text = Url.redact_text(Xml.valid_utf8(raw.last_error:sub(1, Queue.MAX_ERROR_BYTES)):gsub("%c", " "))
         entry.last_error = text
     end
     -- Failed is what the count says, whatever the file claims.
@@ -221,7 +222,9 @@ function Queue.record_failure(library, episode, err, progressed)
         if entry.feed_url == feed_url and entry.guid == episode.guid then
             if not progressed then entry.attempts = math.min(Queue.MAX_ATTEMPTS, entry.attempts + 1) end
             entry.failed = entry.attempts >= Queue.MAX_ATTEMPTS or nil
-            entry.last_error = err and tostring(err):sub(1, Queue.MAX_ERROR_BYTES) or nil
+            -- Shown in the queue list and saved in the library: without any
+            -- token or password an address it quotes carries.
+            entry.last_error = err and Url.redact_text(tostring(err)):sub(1, Queue.MAX_ERROR_BYTES) or nil
             store(library, entries)
             return entry
         end
