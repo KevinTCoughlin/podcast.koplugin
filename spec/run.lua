@@ -40,6 +40,7 @@ local specs = {
     "queue_spec",
     "upnext_spec",
     "fetch_spec",
+    "background_spec",
     "feedcache_spec",
     "directory_spec",
     "abs_spec",

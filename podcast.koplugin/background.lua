@@ -20,6 +20,23 @@ attempt resumes from.
 
 local Background = {}
 
+--- SIGKILLs a child and its process group. `ffiutil.terminateSubProcess`
+-- kills only the group, which the child makes for itself once it runs
+-- (setpgid in runInSubProcess). A job cancelled before then -- the queue
+-- moving on to the next download and being stopped in the same moment --
+-- had no group yet: the kill missed, and the child ran its whole task,
+-- downloading on into the file the next run resumes, while `reap` waited on
+-- it. Call it before anything collects the child, so `pid` is still this
+-- child's and no one else's.
+function Background.kill(pid)
+    pcall(function()
+        local ffi = require("ffi")
+        pcall(ffi.cdef, "int kill(int, int);")
+        ffi.C.kill(-pid, 9)
+        ffi.C.kill(pid, 9)
+    end)
+end
+
 --- Starts `task` in a subprocess and returns a job, or nil and an error.
 -- `on_done(ok, result)` runs on the UI loop when the child finishes: `ok` is
 -- false with an error string when the task raised or returned nothing usable.
@@ -87,6 +104,7 @@ function Background.run(task, on_done, opts)
         if job.done then return end
         job.done = true
         UIManager:unschedule(poll)
+        Background.kill(pid)
         ffiutil.terminateSubProcess(pid)
         local fd = read_fd
         read_fd = nil
