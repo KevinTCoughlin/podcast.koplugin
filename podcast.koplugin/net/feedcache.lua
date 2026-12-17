@@ -213,7 +213,55 @@ function FeedCache:prune(keep)
         end
     end
     if changed then self:save() end
+    self:remove_strays()
     return changed
+end
+
+--- Whether process `pid` still runs. When that cannot be told, it is taken to.
+local function process_alive(pid)
+    local ok, alive = pcall(function()
+        local ffi = require("ffi")
+        pcall(ffi.cdef, "int kill(int, int);")
+        if ffi.C.kill(pid, 0) == 0 then return true end
+        return ffi.errno() ~= 3   -- ESRCH; EPERM means it runs as someone else
+    end)
+    if not ok then return true end
+    return alive
+end
+
+--- The names in directory `dir`: KOReader's lfs where there is one, else ls.
+local function list_dir(dir)
+    local names = {}
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if ok and type(lfs) == "table" and lfs.dir then
+        pcall(function()
+            for name in lfs.dir(dir) do names[#names + 1] = name end
+        end)
+        return names
+    end
+    local pipe = io.popen("ls -1A '" .. dir:gsub("'", "'\\''") .. "' 2>/dev/null")
+    if not pipe then return names end
+    for name in pipe:lines() do names[#names + 1] = name end
+    pipe:close()
+    return names
+end
+
+--- Deletes the temporary files of writers that died mid-write. The refresh
+-- runs in a subprocess that is SIGKILLed when the Wi-Fi goes
+-- (AutoRefresh.cancel), and one killed while writing a feed body or the index
+-- left `<name>.tmp.<pid>` (Library.write_atomically) here for good: the pid
+-- makes every name new, so nothing wrote over it, and prune only removed the
+-- files the index names. One whose process still runs is mid-write and stays.
+-- Returns how many were removed.
+function FeedCache:remove_strays()
+    local removed = 0
+    for _, name in ipairs(list_dir(self.dir)) do
+        local pid = tonumber(name:match("%.tmp%.(%d+)$"))
+        if pid and pid > 0 and not process_alive(pid) then
+            if os.remove(self.dir .. "/" .. name) then removed = removed + 1 end
+        end
+    end
+    return removed
 end
 
 return FeedCache

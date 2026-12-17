@@ -489,6 +489,16 @@ Found by fuzzing the parsers, the library and the vendored mpv control script.
   - A show's own speed follows a redirect made while an episode of it plays,
     and survives the show merging into one already subscribed at the new
     address.
+- Found by a 35-minute soak against local fake feed and audio servers:
+  - A download or refresh cancelled straight after it started (the queue
+    moving on to the next episode and being stopped in the same moment) kept
+    running: KOReader's `terminateSubProcess` kills the child's process group,
+    which the child had not made yet. It downloaded on into the file the next
+    run resumes, for minutes, and outlived KOReader's exit. The child is now
+    killed as well as its group.
+  - A refresh killed while writing the feed cache (the Wi-Fi going mid-write)
+    left a temporary file there for good, a new name each time. Pruning the
+    cache now removes those of writers that are gone.
 
 ### Not yet
 - Only the mpv audio backend exists, so playback does not work on any e-reader.

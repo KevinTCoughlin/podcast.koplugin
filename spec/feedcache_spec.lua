@@ -233,4 +233,45 @@ describe("FeedCache", function()
         assert_.nil_(FeedCache.new{ dir = dir, now = now }.feeds[other])
         assert_.falsy(cache:prune({ URL }))
     end)
+
+    -- A refresh subprocess killed while writing (the Wi-Fi went) left its
+    -- temporary file behind, a new name each time; the soak found them piling
+    -- up in the cache directory.
+    it("removes the temporary files of writers that died, and only those", function()
+        local now = clock()
+        local cache, dir = fresh_cache(now)
+        cache:get(fake_fetch({ ok(FEED_V1, { etag = '"a"' }) }), URL)
+        local body_file = cache.feeds[URL].file
+
+        -- A pid that has exited: a shell's, once it is gone.
+        local pipe = assert(io.popen("sh -c 'echo $$'"))
+        local dead = assert(tonumber(pipe:read("*l")))
+        pipe:close()
+        local ffi = require("ffi")
+        pcall(ffi.cdef, "int getpid(void);")
+        local alive = tonumber(ffi.C.getpid())
+
+        local function touch(name, text)
+            local handle = assert(io.open(dir .. "/" .. name, "wb"))
+            handle:write(text or "partial")
+            handle:close()
+        end
+        local function exists(name)
+            local handle = io.open(dir .. "/" .. name, "rb")
+            if handle then handle:close() end
+            return handle ~= nil
+        end
+        touch("index.lua.tmp." .. dead)
+        touch(body_file .. ".tmp." .. dead, string.rep("x", 4096))
+        touch("index.lua.tmp." .. alive)
+        touch("notes.txt")
+
+        cache:prune({ URL })
+        assert_.falsy(exists("index.lua.tmp." .. dead), "a dead writer's index stayed")
+        assert_.falsy(exists(body_file .. ".tmp." .. dead), "a dead writer's body stayed")
+        assert_.truthy(exists("index.lua.tmp." .. alive), "a live writer's file went")
+        assert_.truthy(exists("notes.txt"))
+        assert_.truthy(exists(body_file))
+        assert_.equal(FEED_V1, (FeedCache.new{ dir = dir, now = now }:_body(URL)))
+    end)
 end)
