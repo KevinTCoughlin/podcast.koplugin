@@ -140,7 +140,7 @@ describe("Durations, strictly: plain seconds or [HH:]MM:SS", function()
     it("reads nothing from what is not one", function()
         for _, text in ipairs({ "+16", "1e3", "12abc", "0x10", "-5", "1:+2", "1:2x", "1:75:00",
             "1:-2", "1::2", ":30", "1:2:", "1:2:3:4", "Infinity", "99999999999999999999",
-            "1:60", "1.5:30", "1:30.5:10", "1:002:03", "1:2:003" }) do
+            "1:60", "1:.5", "1:02:.5", "1.5:30", "1:30.5:10", "1:002:03", "1:2:003" }) do
             assert_.nil_(DateTime.parse_duration(text), text)
         end
     end)
