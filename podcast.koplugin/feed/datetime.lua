@@ -158,7 +158,7 @@ function DateTime.parse_duration(text)
         local dot = part:find(".", 1, true)
         if dot and part:find(".", dot + 1, true) then return nil end
         if #raw > 1 then
-            if dot and index < #raw then return nil end
+            if dot and (dot == 1 or index < #raw) then return nil end
             if index > 1 and ((dot or #part + 1) - 1 > 2 or tonumber(part) >= 60) then return nil end
         end
         parts[#parts + 1] = math.floor(tonumber(part))
