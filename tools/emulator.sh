@@ -27,14 +27,16 @@ TARBALL="$WORK_DIR/koreader-$KOREADER_VERSION.tar.xz"
 
 mkdir -p "$WORK_DIR"
 
+trap 'rm -f "${TARBALL}.partial"' EXIT
 if [ ! -f "$TARBALL" ]; then
     echo "==> downloading KOReader $KOREADER_VERSION"
     if command -v gh >/dev/null 2>&1; then
         gh release download "$KOREADER_VERSION" -R koreader/koreader \
             -p 'koreader-linux-x86_64-*.tar.xz' -O "$TARBALL"
     else
-        curl -fsSL -o "$TARBALL" \
+        curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}.partial" \
             "https://github.com/koreader/koreader/releases/download/$KOREADER_VERSION/koreader-linux-x86_64-$KOREADER_VERSION.tar.xz"
+        mv "${TARBALL}.partial" "$TARBALL"
     fi
 fi
 

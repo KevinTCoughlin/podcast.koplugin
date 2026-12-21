@@ -118,9 +118,14 @@ spawn() {
     GST_PID=$!
 }
 
+quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 start_pipeline() {
     ERROR=""
     chain="$(decode_chain) ! volume volume=$(gst_volume) ! $SINK"
+    url=$(quote "$URL")
 
     if [ "$KIND" = file ]; then
         if [ "$OFFSET" -gt 0 ] && [ "$BYTE_RATE" -gt 0 ]; then
@@ -130,15 +135,15 @@ start_pipeline() {
             # caller's byte rate assumes; mpegaudioparse resynchronises to the
             # next frame header, so a mid-frame landing costs at most one frame.
             skip=$(( OFFSET * BYTE_RATE / 4096 ))
-            spawn "dd if=$URL bs=4096 skip=$skip 2>/dev/null | gst-launch-1.0 -q fdsrc fd=0 ! $chain"
+            spawn "dd if=$url bs=4096 skip=$skip 2>/dev/null | gst-launch-1.0 -q fdsrc fd=0 ! $chain"
         else
             OFFSET=0
-            spawn "gst-launch-1.0 -q filesrc location=$URL ! $chain"
+            spawn "gst-launch-1.0 -q filesrc location=$url ! $chain"
         fi
     else
         case "$FETCH" in
-            wget) fetcher="wget -q -O - $URL" ;;
-            curl) fetcher="curl -s -L $URL" ;;
+            wget) fetcher="wget -q -O - -- $url" ;;
+            curl) fetcher="curl --proto '=http,https' --tlsv1.2 -s -L -- $url" ;;
             *)
                 ERROR="no HTTP client to feed the pipeline"
                 set_state error

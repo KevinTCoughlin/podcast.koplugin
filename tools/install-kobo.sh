@@ -81,7 +81,7 @@ if [ ! -d "$MOUNT/.adds/koreader" ]; then
 fi
 
 mkdir -p "$TARGET"
-rm -rf "$TARGET/$PLUGIN_NAME"
+rm -rf "${TARGET:?}/$PLUGIN_NAME"
 cp -r "$REPO_DIR/$PLUGIN_NAME" "$TARGET/"
 sync
 
