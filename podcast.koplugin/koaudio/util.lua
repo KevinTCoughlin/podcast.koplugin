@@ -90,9 +90,10 @@ end
 -- backends: a status file that has stopped being updated is ambiguous, a dead
 -- pid is not.
 function Util.pid_alive(pid)
-    if not pid then return false end
-    return os.execute("kill -0 " .. tonumber(pid) .. " 2>/dev/null") == true
-        or os.execute("kill -0 " .. tonumber(pid) .. " 2>/dev/null") == 0
+    pid = tonumber(pid)
+    if not pid or pid <= 0 or pid == math.huge or pid ~= math.floor(pid) then return false end
+    local res = os.execute("kill -0 " .. tostring(pid) .. " 2>/dev/null")
+    return res == true or res == 0
 end
 
 function Util.clamp(n, lo, hi)
