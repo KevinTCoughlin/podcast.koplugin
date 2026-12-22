@@ -662,7 +662,7 @@ end
 function Library:forget_download(episode)
     local state = lookup(self, episode)
     if not state then return end
-    if state.path and not shared_download(self, state.path, state) then
+    if state.path and self:in_download_dir(state.path) and not shared_download(self, state.path, state) then
         os.remove(state.path)
     end
     -- A book's other files, and any finished before a download stopped.
