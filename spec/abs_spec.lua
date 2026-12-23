@@ -573,6 +573,23 @@ describe("Http (curl): the request stays off the command line", function()
         assert_.nil_(code)
         assert_.contains(err, "unsafe header")
     end)
+
+    it("falls back to TMPDIR and /tmp when XDG_RUNTIME_DIR is unset", function()
+        local real_getenv = os.getenv
+        local env = { TMPDIR = "/tmp/kopod-test-dir/" }
+        os.getenv = function(name) return env[name] end
+        local ok, err = pcall(function()
+            assert_.equal("/tmp/kopod-test-dir", Http.private_dir())
+            env.TMPDIR = ""
+            assert_.equal("/tmp", Http.private_dir())
+            env.TMPDIR = nil
+            assert_.equal("/tmp", Http.private_dir())
+            env.XDG_RUNTIME_DIR = "/run/user/1000/"
+            assert_.equal("/run/user/1000", Http.private_dir())
+        end)
+        os.getenv = real_getenv
+        if not ok then error(err, 0) end
+    end)
 end)
 
 describe("Fetch: a download with a sign-in", function()

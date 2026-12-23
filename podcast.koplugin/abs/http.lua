@@ -40,10 +40,11 @@ Http.shell_escape = shell_escape
 --- A directory only this user can read, where there is one: the runtime
 -- directory (tmpfs, mode 0700, gone at logout), else TMPDIR, else /tmp.
 function Http.private_dir()
-    for _, dir in ipairs({ os.getenv("XDG_RUNTIME_DIR"), os.getenv("TMPDIR"), "/tmp" }) do
+    for _, name in ipairs({ "XDG_RUNTIME_DIR", "TMPDIR" }) do
+        local dir = os.getenv(name)
         if dir and dir ~= "" then return (dir:gsub("/+$", "")) end
     end
-    return "."
+    return "/tmp"
 end
 
 --- Writes `text` to `path`, readable and writable by this user only. The file
