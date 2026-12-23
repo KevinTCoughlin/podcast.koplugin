@@ -407,3 +407,45 @@ describe("Fetch (luasocket) download edge cases", function()
         end)
     end)
 end)
+
+describe("Fetch (curl) option terminator and protocol restriction", function()
+    it("restricts protocols to http/https and terminates options with -- in get", function()
+        local real_popen = io.popen
+        local seen_cmd
+        io.popen = function(cmd)
+            seen_cmd = cmd
+            return { read = function() return "" end, close = function() return true end }
+        end
+        local ok, err = pcall(function()
+            local fetch = Fetch.new("curl", { user_agent = "spec" })
+            fetch:get("--config=/etc/passwd")
+            assert_.truthy(seen_cmd, "expected curl command")
+            assert_.contains(seen_cmd, "--proto '=http,https'")
+            assert_.contains(seen_cmd, "--proto-redir '=http,https'")
+            assert_.contains(seen_cmd, " -- '--config=/etc/passwd'")
+        end)
+        io.popen = real_popen
+        if not ok then error(err, 0) end
+    end)
+
+    it("restricts protocols to http/https and terminates options with -- in download", function()
+        local real_execute = os.execute
+        local seen_cmd
+        os.execute = function(cmd)
+            seen_cmd = cmd
+            return 1
+        end
+        local path = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-curl-dl-" .. tostring(os.time())
+        local ok, err = pcall(function()
+            local fetch = Fetch.new("curl", { user_agent = "spec" })
+            fetch:download("--config=/etc/passwd", path)
+            assert_.truthy(seen_cmd, "expected curl command")
+            assert_.contains(seen_cmd, "--proto '=http,https'")
+            assert_.contains(seen_cmd, "--proto-redir '=http,https'")
+            assert_.contains(seen_cmd, " -- '--config=/etc/passwd'")
+        end)
+        os.execute = real_execute
+        os.remove(path)
+        if not ok then error(err, 0) end
+    end)
+end)

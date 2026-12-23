@@ -195,6 +195,7 @@ function CurlFetch:get(url, opts)
     local body_path, header_path = temp, temp .. ".headers"
     local parts = {
         "curl", "-sS", "-L", "--max-redirs", tostring(MAX_REDIRECTS),
+        "--proto", "'=http,https'", "--proto-redir", "'=http,https'",
         "--max-time", tostring(opts.timeout or DEFAULT_TIMEOUT),
         "-A", shell_escape(self.user_agent),
         "-o", shell_escape(body_path),
@@ -208,6 +209,7 @@ function CurlFetch:get(url, opts)
         parts[#parts + 1] = "-H"
         parts[#parts + 1] = shell_escape(name .. ": " .. value)
     end
+    parts[#parts + 1] = "--"
     parts[#parts + 1] = shell_escape(url)
 
     local pipe = io.popen(table.concat(parts, " ") .. " 2>/dev/null")
@@ -280,6 +282,7 @@ function CurlFetch:download(url, path, opts)
         -- --fail: without it an error page (a 404, say) is saved as the
         -- episode and reported as a successful download.
         "curl", "-sS", "--fail",
+        "--proto", "'=http,https'", "--proto-redir", "'=http,https'",
         "--max-time", tostring(opts.timeout or 0),   -- 0 = no overall limit
         "--connect-timeout", "20",
         -- Give up on a connection that has stalled below 1 KiB/s for 30 s
@@ -316,6 +319,7 @@ function CurlFetch:download(url, path, opts)
         -- carry its token to wherever a redirect points.
         parts[#parts + 1] = "-L"
     end
+    parts[#parts + 1] = "--"
     parts[#parts + 1] = shell_escape(url)
 
     local ok = os.execute(table.concat(parts, " ") .. " >/dev/null 2>&1")
