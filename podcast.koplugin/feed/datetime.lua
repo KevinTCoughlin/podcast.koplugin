@@ -157,11 +157,12 @@ function DateTime.parse_duration(text)
         if part:find("[^%d.]") or not part:find("%d") then return nil end
         local dot = part:find(".", 1, true)
         if dot and part:find(".", dot + 1, true) then return nil end
-        if #raw > 1 then
-            if dot and (dot == 1 or index < #raw) then return nil end
-            if index > 1 and ((dot or #part + 1) - 1 > 2 or tonumber(part) >= 60) then return nil end
-        end
-        parts[#parts + 1] = math.floor(tonumber(part))
+        if #raw > 1 and dot and (dot == 1 or index < #raw) then return nil end
+        -- Drop the fraction before conversion so 59.999... cannot round up to 60.
+        local whole = dot and part:sub(1, dot - 1) or part
+        local value = whole == "" and 0 or tonumber(whole)
+        if index > 1 and (#whole > 2 or value >= 60) then return nil end
+        parts[#parts + 1] = value
     end
 
     local seconds
