@@ -147,3 +147,26 @@ describe("koaudio Util.pid_alive", function()
         if not ok then error(err, 0) end
     end)
 end)
+
+describe("MpvBackend:play option terminator", function()
+    it("places -- before item.url so option-shaped URLs are not parsed as mpv flags", function()
+        local Mpv = require("koaudio.backends.mpv")
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-mpv-opt-" .. tostring(os.time())
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local backend = Mpv.new({ runtime_dir = dir })
+        local real_execute = os.execute
+        local seen_cmd
+        os.execute = function(cmd)
+            seen_cmd = cmd
+            return 0
+        end
+        local ok, err = pcall(function()
+            backend:play({ url = "--log-file=/tmp/pwn", kind = "file" })
+            assert_.truthy(seen_cmd, "expected mpv spawn command")
+            assert_.contains(seen_cmd, " -- '\\''--log-file=/tmp/pwn'\\''")
+        end)
+        os.execute = real_execute
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+end)
