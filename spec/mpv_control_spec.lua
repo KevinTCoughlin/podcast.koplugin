@@ -106,3 +106,67 @@ describe("mpv_control playback speed", function()
         assert_.equal("90", status.elapsed)
     end)
 end)
+
+describe("koaudio Util.pid_alive", function()
+    it("returns false for non-numeric, zero, negative, or fractional pids without calling kill", function()
+        local real_execute = os.execute
+        local calls = 0
+        os.execute = function()
+            calls = calls + 1
+            return 0
+        end
+        local ok, err = pcall(function()
+            assert_.falsy(Util.pid_alive(nil))
+            assert_.falsy(Util.pid_alive(""))
+            assert_.falsy(Util.pid_alive("not-a-pid"))
+            assert_.falsy(Util.pid_alive(0))
+            assert_.falsy(Util.pid_alive(-1))
+            assert_.falsy(Util.pid_alive(12.5))
+            assert_.falsy(Util.pid_alive(math.huge))
+            assert_.equal(0, calls, "invalid pids must not invoke kill")
+        end)
+        os.execute = real_execute
+        if not ok then error(err, 0) end
+    end)
+
+    it("invokes os.execute only once per check on LuaJIT (exit code 0)", function()
+        local real_execute = os.execute
+        local calls = 0
+        local seen_cmd
+        os.execute = function(cmd)
+            calls = calls + 1
+            seen_cmd = cmd
+            return 0
+        end
+        local ok, err = pcall(function()
+            assert_.truthy(Util.pid_alive(12345))
+            assert_.equal(1, calls)
+            assert_.equal("kill -0 12345 2>/dev/null", seen_cmd)
+        end)
+        os.execute = real_execute
+        if not ok then error(err, 0) end
+    end)
+end)
+
+describe("MpvBackend:play option terminator", function()
+    it("places -- before item.url so option-shaped URLs are not parsed as mpv flags", function()
+        local Mpv = require("koaudio.backends.mpv")
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-mpv-opt-" .. tostring(os.time())
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local backend = Mpv.new({ runtime_dir = dir })
+        local real_execute = os.execute
+        local seen_cmd
+        os.execute = function(cmd)
+            seen_cmd = cmd
+            return 0
+        end
+        local ok, err = pcall(function()
+            backend:play({ url = "--log-file=/tmp/pwn", kind = "file" })
+            assert_.truthy(seen_cmd, "expected mpv spawn command")
+            assert_.contains(seen_cmd, " -- '\\''--log-file=/tmp/pwn'\\''")
+        end)
+        os.execute = real_execute
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+end)

@@ -147,8 +147,11 @@ function MpvBackend:play(item, opts)
         args[#args + 1] = "--demuxer-readahead-secs=10"
     end
 
+    -- `--` ends the options: mpv reads any argument that starts with "-" as
+    -- one, wherever it is, so a URL of "--log-file=<path>" overwrote that
+    -- file with mpv's log.
     local cmd = string.format(
-        "KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s mpv %s %s >%s 2>&1 & echo $! >%s",
+        "KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s mpv %s -- %s >%s 2>&1 & echo $! >%s",
         Util.shell_escape(self.status_path),
         Util.shell_escape(self.command_path),
         table.concat(args, " "),

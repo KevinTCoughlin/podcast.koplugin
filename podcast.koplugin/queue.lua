@@ -359,16 +359,6 @@ function Queue.start(library, opts)
             return step()
         end
 
-        local headers, headers_err
-        if opts.headers_for then headers, headers_err = opts.headers_for(entry) end
-        if headers_err then
-            Queue.record_failure(library, entry, headers_err, false)
-            this.summary.failed[#this.summary.failed + 1] = entry
-            library:save()
-            if opts.on_item then opts.on_item(entry, { error = headers_err }) end
-            return step()
-        end
-
         local path = library:episode_path(entry)
         local stem = path:gsub("%.[%w]+$", "")
         local url = entry.url
@@ -391,6 +381,24 @@ function Queue.start(library, opts)
             end
             track_index = done + 1
             path, url = track_paths[track_index], entry.tracks[track_index].url
+        end
+
+        local headers, headers_err
+        if opts.headers_for then
+            local target = entry
+            if url ~= entry.url then
+                target = {}
+                for field, value in pairs(entry) do target[field] = value end
+                target.url = url
+            end
+            headers, headers_err = opts.headers_for(target)
+        end
+        if headers_err then
+            Queue.record_failure(library, entry, headers_err, false)
+            this.summary.failed[#this.summary.failed + 1] = entry
+            library:save()
+            if opts.on_item then opts.on_item(entry, { error = headers_err }) end
+            return step()
         end
         local last_track = not track_index or track_index == #entry.tracks
         local before = Fetch.file_size(path)
