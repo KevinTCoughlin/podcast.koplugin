@@ -100,6 +100,7 @@ describe("DateTime fuzz findings", function()
         assert_.equal(3723, DateTime.parse_duration(" 1:02:03 "))
         assert_.equal(62, DateTime.parse_duration("62.5"))
         assert_.equal(723, DateTime.parse_duration("12:03.25"))
+        assert_.equal(119, DateTime.parse_duration("1:59.9999999999999999"))
     end)
 
     it("formats nothing for a non-finite duration", function()
