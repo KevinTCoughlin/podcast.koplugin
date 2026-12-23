@@ -405,6 +405,33 @@ describe("Queue: downloading a book of several files", function()
         assert_.len(0, result.deleted)
         assert_.truthy(library:is_downloaded(book))
     end)
+
+    it("refuses to send a sign-in token to a track URL off the Audiobookshelf server", function()
+        local library, book, queued, bodies = setup()
+        local evil_url = "https://evil.example/api/items/" .. BOOK_ONE .. "/file/999/download"
+        queued.tracks[2].url = evil_url
+        bodies[evil_url] = "stolen"
+        assert_.truthy(Queue.download_now(library, queued))
+
+        local account = Account.new{ path = temp_path("abs.lua") }
+        account:set_server(SERVER)
+        account:set_tokens{ access_token = "secret-book-token-1234", legacy = true }
+        local source = Source.new{ account = account }
+        local fetch = book_fetch(bodies)
+        local finished
+        Queue.start(library, {
+            run = Background.run_inline,
+            fetch = fetch,
+            headers_for = function(entry) return source:headers_for(entry) end,
+            on_finished = function(summary) finished = summary end,
+        })
+        assert_.deep_equal({ queued.tracks[1].url }, fetch.order)
+        assert_.deep_equal({ "Bearer secret-book-token-1234" }, fetch.headers)
+        assert_.falsy(library:is_downloaded(book))
+        assert_.len(1, finished.failed)
+        local _index, entry = Queue.find(library, book)
+        assert_.contains(entry.last_error, "Audiobookshelf")
+    end)
 end)
 
 --- A mock Audiobookshelf keeping a book's progress as 2.39.0 does: at
