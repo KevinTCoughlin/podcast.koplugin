@@ -475,6 +475,25 @@ describe("Client: where the token may go", function()
         assert_.truthy(client:owns("https://host.example/abs/api/items/x/file/1"))
         assert_.falsy(client:owns("https://host.example/other/api/items/x/file/1"))
     end)
+
+    it("refuses trailing, encoded, or backslash path traversal out of /api/", function()
+        local client = signed_in_client(mock_server{})
+        for _, url in ipairs({
+            SERVER .. "/api/..",
+            SERVER .. "/api/.",
+            SERVER .. "/api/items/..",
+            SERVER .. "/api/%2e%2e/secret",
+            SERVER .. "/api/%2E%2E/secret",
+            SERVER .. "/api/.%2e/secret",
+            SERVER .. "/api/items/x%2f..%2f..%2fsecret",
+            SERVER .. "/api/..\\secret",
+            SERVER .. "/api/items/x%3ftoken=1",
+        }) do
+            local headers, _err, kind = client:auth_headers(url)
+            assert_.nil_(headers, url)
+            assert_.equal("denied", kind, url)
+        end
+    end)
 end)
 
 --- Runs `body` with io.popen and os.execute replaced: each command is

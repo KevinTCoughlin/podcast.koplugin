@@ -700,8 +700,16 @@ function Client:owns(url)
     if Account.origin(url) ~= Account.origin(server) then return false end
     local base_path = server:match("^https?://[^/]+(.*)$") or ""
     local path = url:match("^https?://[^/]+(.*)$") or ""
-    return path:sub(1, #base_path + 5) == base_path .. "/api/" and not path:find("/%.%.?/")
-        and not path:find("[?#]")
+    if path:sub(1, #base_path + 5) ~= base_path .. "/api/" or path:find("[?#\\]") then
+        return false
+    end
+    local rest = path:sub(#base_path + 6)
+    local decoded = rest:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
+    if decoded:find("[?#\\%c]") then return false end
+    for segment in (decoded .. "/"):gmatch("([^/]*)/") do
+        if segment == "." or segment == ".." then return false end
+    end
+    return true
 end
 
 --- The headers that authorize a request for `url` (a stream or a
