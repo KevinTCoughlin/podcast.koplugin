@@ -96,6 +96,11 @@ describe("DateTime fuzz findings", function()
         end
     end)
 
+    it("rejects clock durations before integer multiplication can wrap", function()
+        assert_.nil_(DateTime.parse_duration("4611686018427387904:01"))
+        assert_.nil_(DateTime.parse_duration("4611686018427387904:00:01"))
+    end)
+
     it("still reads plain and fractional durations", function()
         assert_.equal(3723, DateTime.parse_duration(" 1:02:03 "))
         assert_.equal(62, DateTime.parse_duration("62.5"))

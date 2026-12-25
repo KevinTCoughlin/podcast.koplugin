@@ -161,6 +161,8 @@ function DateTime.parse_duration(text)
         -- Drop the fraction before conversion so 59.999... cannot round up to 60.
         local whole = dot and part:sub(1, dot - 1) or part
         local value = whole == "" and 0 or tonumber(whole)
+        -- Bound the leading field before scaling it to avoid integer overflow.
+        if index == 1 and value >= MAX_DURATION then return nil end
         if index > 1 and (#whole > 2 or value >= 60) then return nil end
         parts[#parts + 1] = value
     end
