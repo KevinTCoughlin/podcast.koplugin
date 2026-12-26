@@ -122,6 +122,42 @@ describe("Parser.parse episodes", function()
         assert_.equal(99, feed.episodes[1].size)
     end)
 
+    it("ignores empty or whitespace audio enclosure URLs instead of resolving to base_url or blocking fallbacks", function()
+        local base = "https://example.org/shows/feed.xml"
+        local feed = Parser.parse(rss(nil, [[
+            <item><title>Empty only</title><guid>g1</guid>
+              <enclosure url="" type="audio/mpeg"/></item>
+            <item><title>Whitespace only</title><guid>g2</guid>
+              <enclosure url="   " type="audio/mpeg"/></item>
+            <item><title>Missing url attr</title><guid>g3</guid>
+              <enclosure type="audio/mpeg"/></item>
+            <item><title>Fallback after empty</title><guid>g4</guid>
+              <enclosure url="" type="audio/mpeg"/>
+              <media:content url="audio/ep4.mp3" type="audio/mpeg" filesize="42"/></item>
+            <item><title>Empty after valid</title><guid>g5</guid>
+              <enclosure url="audio/ep5.mp3" type="audio/mpeg"/>
+              <enclosure url="" type="audio/mpeg"/></item>
+        ]]), { base_url = base })
+        assert_.len(2, feed.episodes)
+        assert_.equal("https://example.org/shows/audio/ep4.mp3", feed.episodes[1].url)
+        assert_.equal(42, feed.episodes[1].size)
+        assert_.equal("https://example.org/shows/audio/ep5.mp3", feed.episodes[2].url)
+
+        local no_base = Parser.parse(rss(nil, [[
+            <item><title>Empty without base</title>
+              <enclosure url="" type="audio/mpeg"/></item>
+        ]]))
+        assert_.len(0, no_base.episodes)
+
+        local atom = Parser.parse([[
+            <feed xmlns="http://www.w3.org/2005/Atom"><title>A</title>
+              <entry><id>1</id><title>Empty Atom</title>
+                <link rel="enclosure" type="audio/mpeg" href="  "/></entry>
+            </feed>
+        ]], { base_url = base })
+        assert_.len(0, atom.episodes)
+    end)
+
     it("uses the enclosure URL as identity when there is no guid", function()
         local feed = Parser.parse(rss(nil, [[
             <item><title>E</title>

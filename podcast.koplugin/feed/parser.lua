@@ -48,8 +48,8 @@ local AUDIO_EXTENSIONS = {
 }
 
 local function looks_like_audio(url, mime)
+    if type(url) ~= "string" or not url:find("%S") then return false end
     if is_audio_type(mime) then return true end
-    if not url then return false end
     local path = url:gsub("#.*$", ""):gsub("%?.*$", "")
     local extension = (path:match("%.([%w]+)$") or ""):lower()
     return AUDIO_EXTENSIONS[extension] == true
@@ -192,7 +192,7 @@ end
 Parser.distinct_guid = distinct_guid
 
 local function finish_episode(raw, opts)
-    if not raw.url then return nil end
+    if not raw.url or raw.url == "" then return nil end
 
     local duration = DateTime.parse_duration(raw.duration_raw)
     local published = DateTime.parse(raw.published_raw)
