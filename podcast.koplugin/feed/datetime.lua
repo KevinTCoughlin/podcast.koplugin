@@ -68,9 +68,10 @@ local function parse_offset(text)
     text = text:gsub("%s", "")
     local sign, hours, minutes = text:match("^([+%-])(%d%d):?(%d%d)$")
     -- Real offsets run from -12:00 to +14:00; "+9999" is noise, read as UTC.
-    if sign and (tonumber(hours) > 14 or tonumber(minutes) > 59) then return 0 end
     if sign then
+        if tonumber(minutes) > 59 then return 0 end
         local seconds = tonumber(hours) * 3600 + tonumber(minutes) * 60
+        if seconds > 14 * 3600 then return 0 end
         return (sign == "-") and -seconds or seconds
     end
     local zone = ZONES[text:lower()]

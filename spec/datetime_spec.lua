@@ -158,6 +158,7 @@ describe("DateTime.parse, forms feeds use that the RFCs do not", function()
     it("reads an offset past +14:00 as UTC rather than moving the episode days", function()
         assert_.equal(REFERENCE, DateTime.parse("Tue, 15 Jan 2026 04:47:54 +9999"))
         assert_.equal(REFERENCE, DateTime.parse("2026-01-15T04:47:54+15:00"))
+        assert_.equal(REFERENCE, DateTime.parse("2026-01-15T04:47:54+14:01"))
         assert_.equal(REFERENCE, DateTime.parse("2026-01-15T18:47:54+14:00"))
     end)
 
