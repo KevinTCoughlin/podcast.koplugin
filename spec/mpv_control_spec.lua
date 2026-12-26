@@ -170,3 +170,62 @@ describe("MpvBackend:play option terminator", function()
         if not ok then error(err, 0) end
     end)
 end)
+
+describe("koaudio Util.write_private", function()
+    local function mode_of(path)
+        local pipe = io.popen("stat -c '%a' " .. Util.shell_escape(path)
+            .. " 2>/dev/null || stat -f '%Lp' " .. Util.shell_escape(path) .. " 2>/dev/null")
+        local out = pipe and pipe:read("*a") or ""
+        if pipe then pipe:close() end
+        return out:match("%d+")
+    end
+
+    it("never writes a secret through a pre-existing world-readable file or symlink", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-priv-" .. tostring(os.time())
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local ok, err = pcall(function()
+            local loose = dir .. "/headers.conf"
+            local handle = assert(io.open(loose, "wb"))
+            handle:write("old")
+            handle:close()
+            os.execute("chmod 644 " .. Util.shell_escape(loose))
+
+            assert_.truthy(Util.write_private(loose, "secret-1"))
+            assert_.equal("600", mode_of(loose))
+            assert_.equal("secret-1", Util.read_file(loose))
+
+            local target = dir .. "/elsewhere"
+            handle = assert(io.open(target, "wb"))
+            handle:write("untouched")
+            handle:close()
+            local link = dir .. "/link.conf"
+            os.execute("ln -s " .. Util.shell_escape(target) .. " " .. Util.shell_escape(link))
+
+            assert_.truthy(Util.write_private(link, "secret-2"))
+            assert_.equal("untouched", Util.read_file(target), "wrote through the symlink")
+            assert_.equal("secret-2", Util.read_file(link))
+            assert_.equal("600", mode_of(link))
+
+            local subdir = dir .. "/existing-dir"
+            os.execute("mkdir -p " .. Util.shell_escape(subdir))
+            assert_.falsy(Util.write_private(subdir, "secret-3"))
+        end)
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+
+    it("refuses to write when private file creation fails", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-priv-fail-" .. tostring(os.time())
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local path = dir .. "/headers.conf"
+        local real_execute = os.execute
+        os.execute = function() return 1 end
+        local ok, err = pcall(function()
+            assert_.falsy(Util.write_private(path, "secret-4"))
+            assert_.nil_(Util.read_file(path), "must not create file with default umask on failure")
+        end)
+        os.execute = real_execute
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+end)

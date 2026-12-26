@@ -43,12 +43,17 @@ function Util.write_file_atomic(path, content)
     return os.rename(tmp, path)
 end
 
---- Writes `content` to `path`, readable by this user only: the file is
--- created empty under umask 077, then filled, so it is never readable by
--- anyone else even for a moment. For what must not be world-readable, such as
--- a request header carrying a sign-in. Returns true, or false.
+--- Writes `content` to `path`, readable by this user only: any pre-existing
+-- file or link is removed first and the new file is created empty under
+-- umask 077 with noclobber (O_EXCL), then verified to be a regular non-symlink
+-- file before filling, so a secret is never written through a symlink or into
+-- an existing looser-mode file. Returns true, or false.
 function Util.write_private(path, content)
-    os.execute("umask 077 && : > " .. Util.shell_escape(path) .. " 2>/dev/null")
+    local quoted = Util.shell_escape(path)
+    local made = os.execute("(umask 077 && rm -f -- " .. quoted .. " && set -C && : > " .. quoted
+        .. " && [ -f " .. quoted .. " ] && [ ! -L " .. quoted .. " ]) 2>/dev/null")
+    -- 0 from LuaJIT and Lua 5.1 (KOReader's), true from 5.2 and later.
+    if made ~= true and made ~= 0 then return false end
     local f = io.open(path, "wb")
     if not f then return false end
     local ok = f:write(content)
