@@ -94,19 +94,7 @@ Opml.from_latin1 = from_latin1
 
 --- The document as UTF-8, without a byte order mark.
 function Opml.to_utf8(document)
-    local head = document:sub(1, 3)
-    if head == "\239\187\191" then return document:sub(4) end
-    local two = document:sub(1, 2)
-    if two == "\255\254" then return from_utf16(document:sub(3), true) end
-    if two == "\254\255" then return from_utf16(document:sub(3), false) end
-    -- No BOM, but an XML declaration naming a single-byte encoding.
-    local declaration = document:match("^%s*<%?xml[^>]*%?>")
-    local encoding = declaration and declaration:lower():match("encoding%s*=%s*[\"']([^\"']+)")
-    if encoding == "iso-8859-1" or encoding == "latin1" or encoding == "latin-1"
-        or encoding == "windows-1252" or encoding == "cp1252" then
-        return from_latin1(document)
-    end
-    return document
+    return Xml.to_utf8(document)
 end
 
 --- Normalises a feed URL from an OPML file. Returns nil for anything that is

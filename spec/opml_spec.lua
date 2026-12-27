@@ -103,6 +103,18 @@ describe("Opml.parse", function()
         assert_.equal("Caf\195\169", result.feeds[1].title)
     end)
 
+    it("leaves valid UTF-8 alone even when the declaration says Latin-1", function()
+        local result = Opml.parse('<?xml version="1.0" encoding="ISO-8859-1"?>' ..
+            '<opml><body><outline text="Caf\195\169" xmlUrl="http://a.example/f"/></body></opml>')
+        assert_.equal("Caf\195\169", result.feeds[1].title)
+    end)
+
+    it("decodes Windows-1252 punctuation instead of C1 control characters", function()
+        local result = Opml.parse('<?xml version="1.0" encoding="windows-1252"?>' ..
+            '<opml><body><outline text="Tom\146s Show \151 Ep 1" xmlUrl="http://a.example/f"/></body></opml>')
+        assert_.equal("Tom\226\128\153s Show \226\128\148 Ep 1", result.feeds[1].title)
+    end)
+
     it("replaces broken UTF-8 in a title rather than passing it on", function()
         local result = Opml.parse('<opml><body><outline text="A\255B\195" ' ..
             'xmlUrl="http://a.example/f"/></body></opml>')
