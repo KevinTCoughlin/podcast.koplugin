@@ -8,7 +8,7 @@ local SCRIPT = here .. "/../podcast.koplugin/koaudio/backends/mpv_control.lua"
 local STATUS = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-mpv-" .. tostring(os.time()) .. ".status"
 
 --- Loads the control script against `metadata`; returns its event handlers.
-local function load_control(metadata)
+local function load_control(metadata, kind)
     local events = {}
     local mp = {
         get_property_native = function() return metadata end,
@@ -23,7 +23,10 @@ local function load_control(metadata)
         register_event = function(name, handler) events[name] = handler end,
     }
     local fake_os = setmetatable({
-        getenv = function(name) if name == "KOAUDIO_STATUS" then return STATUS end end,
+        getenv = function(name)
+            if name == "KOAUDIO_STATUS" then return STATUS end
+            if name == "KOAUDIO_KIND" then return kind end
+        end,
     }, { __index = os })
     local chunk = assert(loadfile(SCRIPT))
     setfenv(chunk, setmetatable({ mp = mp, os = fake_os }, { __index = _G }))
@@ -58,6 +61,30 @@ describe("mpv_control status file", function()
         assert_.equal("error", status.state)
         assert_.equal(1, state_lines)
         assert_.equal("broken state=stopped", status.error)
+    end)
+
+    it("reports stopped on normal file EOF and error on stream EOF", function()
+        local events = load_control({}, "file")
+        os.remove(STATUS)
+        events["end-file"]({ reason = "eof" })
+        local status = read_status()
+        assert_.equal("stopped", status.state)
+        assert_.nil_(status.error)
+
+        events = load_control({}, "stream")
+        os.remove(STATUS)
+        events["end-file"]({ reason = "eof" })
+        status = read_status()
+        assert_.equal("error", status.state)
+    end)
+
+    it("preserves event.file_error when end-file reports an error", function()
+        local events = load_control({}, "file")
+        os.remove(STATUS)
+        events["end-file"]({ reason = "error", file_error = "loading failed" })
+        local status = read_status()
+        assert_.equal("error", status.state)
+        assert_.equal("loading failed", status.error)
     end)
 end)
 
@@ -163,7 +190,11 @@ describe("MpvBackend:play option terminator", function()
         local ok, err = pcall(function()
             backend:play({ url = "--log-file=/tmp/pwn", kind = "file" })
             assert_.truthy(seen_cmd, "expected mpv spawn command")
+            assert_.contains(seen_cmd, "KOAUDIO_KIND=file")
             assert_.contains(seen_cmd, " -- '\\''--log-file=/tmp/pwn'\\''")
+            backend.pid = nil
+            backend:play({ url = "https://example.com/live", kind = "stream" })
+            assert_.contains(seen_cmd, "KOAUDIO_KIND=stream")
         end)
         os.execute = real_execute
         os.execute("rm -rf " .. Util.shell_escape(dir))

@@ -150,10 +150,12 @@ function MpvBackend:play(item, opts)
     -- `--` ends the options: mpv reads any argument that starts with "-" as
     -- one, wherever it is, so a URL of "--log-file=<path>" overwrote that
     -- file with mpv's log.
+    local kind = item.kind == "file" and "file" or "stream"
     local cmd = string.format(
-        "KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s mpv %s -- %s >%s 2>&1 & echo $! >%s",
+        "KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_KIND=%s mpv %s -- %s >%s 2>&1 & echo $! >%s",
         Util.shell_escape(self.status_path),
         Util.shell_escape(self.command_path),
+        kind,
         table.concat(args, " "),
         Util.shell_escape(item.url),
         Util.shell_escape(self.log_path),
