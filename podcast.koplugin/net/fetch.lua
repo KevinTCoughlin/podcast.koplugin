@@ -347,6 +347,13 @@ function CurlFetch:download(url, path, opts)
     return size, nil
 end
 
+--- The lowercase scheme when `url` is http or https with a host, else nil.
+local function http_scheme(url)
+    if type(url) ~= "string" then return nil end
+    local scheme = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://[^/%s]")
+    return scheme and scheme:lower() or nil
+end
+
 local KoreaderFetch = {}
 KoreaderFetch.__index = KoreaderFetch
 
@@ -359,10 +366,15 @@ function KoreaderFetch:get(url, opts)
     -- Redirects are followed here rather than by luasocket, which cannot
     -- follow one across schemes -- and http -> https is the commonest
     -- redirect a feed has. It would also hide the hop codes we need.
-    local current, hops = url, {}
+    local current, hops, last_code = url, {}, nil
     socketutil:set_timeout(opts.timeout or DEFAULT_TIMEOUT, opts.timeout or DEFAULT_TIMEOUT)
     while true do
-        local client = current:match("^https:") and require("ssl.https") or require("socket.http")
+        local scheme = http_scheme(current)
+        if not scheme then
+            socketutil:reset_timeout()
+            return nil, "unsupported protocol", last_code
+        end
+        local client = scheme == "https" and require("ssl.https") or require("socket.http")
         local sink = {}
         local table_sink, received, too_large = ltn12.sink.table(sink), 0, false
         local ok, code, response_headers = client.request{
@@ -399,6 +411,7 @@ function KoreaderFetch:get(url, opts)
                 return nil, "too many redirects", code
             end
             hops[#hops + 1] = code
+            last_code = code
             current = Url.resolve(current, location)
         else
             socketutil:reset_timeout()
@@ -413,10 +426,12 @@ end
 
 function KoreaderFetch:download(url, path, opts)
     opts = opts or {}
+    local scheme = http_scheme(url)
+    if not scheme then return file_size(path), "unsupported protocol" end
     local extra = extra_headers(opts.headers)
     if extra == false then return file_size(path), "unsafe request header" end
     local socketutil = require("socketutil")
-    local client = url:match("^https:") and require("ssl.https") or require("socket.http")
+    local client = scheme == "https" and require("ssl.https") or require("socket.http")
 
     local already = file_size(path)
     local headers = { ["User-Agent"] = self.user_agent }
