@@ -126,3 +126,246 @@ describe("gst_control.sh paused position", function()
         if not ok then error(err, 0) end
     end)
 end)
+
+describe("gst_control.sh file exit status and paused teardown", function()
+    it("reports error with sanitized CR when a file pipeline exits non-zero", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-err-" .. tostring(os.time())
+        local bin = dir .. "/bin"
+        local status_path = dir .. "/status"
+        local cmd_path = dir .. "/cmd"
+        local log_path = dir .. "/log"
+        local pid_path = dir .. "/pid"
+        local audio_path = dir .. "/episode.mp3"
+
+        os.execute("mkdir -p " .. Util.shell_escape(bin))
+        write_file(cmd_path, "")
+        write_file(audio_path, "")
+
+        local stub_gst = bin .. "/gst-launch-1.0"
+        write_file(stub_gst, "#!/bin/sh\nprintf 'decode failed\\rstate=stopped\\n' >&2\nexit 1\n")
+        os.execute("chmod +x " .. Util.shell_escape(stub_gst))
+
+        local ok, err = pcall(function()
+            local spawn = string.format(
+                "PATH=%s:$PATH KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s "
+                .. "KOAUDIO_URL=%s KOAUDIO_KIND=file KOAUDIO_SINK=fakesink "
+                .. "KOAUDIO_VOLUME=70 KOAUDIO_FETCH=none KOAUDIO_START=0 "
+                .. "KOAUDIO_BYTE_RATE=0 sh %s >/dev/null 2>&1 & echo $! >%s",
+                Util.shell_escape(bin),
+                Util.shell_escape(status_path),
+                Util.shell_escape(cmd_path),
+                Util.shell_escape(log_path),
+                Util.shell_escape(audio_path),
+                Util.shell_escape(SCRIPT),
+                Util.shell_escape(pid_path)
+            )
+            os.execute("sh -c " .. Util.shell_escape(spawn))
+
+            local pid = tonumber((Util.read_file(pid_path) or ""):match("%d+"))
+            assert_.truthy(wait_for(function() return pid and not Util.pid_alive(pid) end, 5),
+                "control script never exited")
+
+            local status = Util.parse_status(Util.read_file(status_path))
+            assert_.truthy(status, "status file missing")
+            assert_.equal("error", status.state, "non-zero file pipeline exit must report error")
+            assert_.contains(status.error or "", "decode failed")
+            assert_.falsy((status.error or ""):find("\r", 1, true), "CR must be stripped from error")
+        end)
+
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+
+    it("stops a paused file pipeline cleanly with SIGCONT after SIGTERM", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-stop-" .. tostring(os.time())
+        local bin = dir .. "/bin"
+        local status_path = dir .. "/status"
+        local cmd_path = dir .. "/cmd"
+        local log_path = dir .. "/log"
+        local pid_path = dir .. "/pid"
+        local audio_path = dir .. "/episode.mp3"
+        local marker_path = dir .. "/clean-term"
+
+        os.execute("mkdir -p " .. Util.shell_escape(bin))
+        write_file(cmd_path, "")
+        write_file(audio_path, "")
+
+        local stub_gst = bin .. "/gst-launch-1.0"
+        write_file(stub_gst,
+            "#!/bin/sh\ntrap 'echo ok > \"$KOAUDIO_MARKER\"; exit 0' TERM\nsleep 30 &\nwait $!\n")
+        os.execute("chmod +x " .. Util.shell_escape(stub_gst))
+        -- macOS lacks setsid and /proc; provide a POSIX setsid shim when absent
+        -- so process-group signaling matches Linux and Kobo firmware.
+        if not Util.has_command("setsid") then
+            local stub_setsid = bin .. "/setsid"
+            write_file(stub_setsid,
+                "#!/bin/sh\nexec python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \"$@\"\n")
+            os.execute("chmod +x " .. Util.shell_escape(stub_setsid))
+        end
+
+        local ok, err = pcall(function()
+            local spawn = string.format(
+                "PATH=%s:$PATH KOAUDIO_MARKER=%s KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s "
+                .. "KOAUDIO_URL=%s KOAUDIO_KIND=file KOAUDIO_SINK=fakesink "
+                .. "KOAUDIO_VOLUME=70 KOAUDIO_FETCH=none KOAUDIO_START=0 "
+                .. "KOAUDIO_BYTE_RATE=0 sh %s >/dev/null 2>&1 & echo $! >%s",
+                Util.shell_escape(bin),
+                Util.shell_escape(marker_path),
+                Util.shell_escape(status_path),
+                Util.shell_escape(cmd_path),
+                Util.shell_escape(log_path),
+                Util.shell_escape(audio_path),
+                Util.shell_escape(SCRIPT),
+                Util.shell_escape(pid_path)
+            )
+            os.execute("sh -c " .. Util.shell_escape(spawn))
+
+            local function read_status()
+                return Util.parse_status(Util.read_file(status_path))
+            end
+
+            assert_.truthy(wait_for(function()
+                local s = read_status()
+                return s and s.state == "playing"
+            end, 5), "pipeline never reached playing state")
+
+            write_file(cmd_path, "1 pause\n")
+            assert_.truthy(wait_for(function()
+                local s = read_status()
+                return s and s.seq == "1" and s.state == "paused"
+            end, 5), "pipeline never paused")
+
+            local handle = assert(io.open(cmd_path, "a"))
+            handle:write("2 stop\n")
+            handle:close()
+
+            local pid = tonumber((Util.read_file(pid_path) or ""):match("%d+"))
+            assert_.truthy(wait_for(function() return pid and not Util.pid_alive(pid) end, 5),
+                "control script never stopped")
+            assert_.truthy(Util.read_file(marker_path),
+                "paused file pipeline must receive SIGCONT so it handles SIGTERM cleanly")
+        end)
+
+        local pid = tonumber((Util.read_file(pid_path) or ""):match("%d+"))
+        if pid and Util.pid_alive(pid) then
+            os.execute("kill -KILL " .. tostring(pid) .. " 2>/dev/null")
+        end
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+
+    it("restores the frozen offset when resuming a paused file whose pipeline exited", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-resume-" .. tostring(os.time())
+        local bin = dir .. "/bin"
+        local status_path = dir .. "/status"
+        local cmd_path = dir .. "/cmd"
+        local log_path = dir .. "/log"
+        local pid_path = dir .. "/pid"
+        local audio_path = dir .. "/episode.mp3"
+        local now_file = dir .. "/now"
+        local count_file = dir .. "/count"
+        local gst_pid_file = dir .. "/gst-pid"
+
+        os.execute("mkdir -p " .. Util.shell_escape(bin))
+        write_file(now_file, "100\n")
+        write_file(cmd_path, "")
+        write_file(audio_path, string.rep("x", 1024))
+        write_file(count_file, "0\n")
+
+        local stub_date = bin .. "/date"
+        write_file(stub_date, "#!/bin/sh\ncat " .. Util.shell_escape(now_file) .. "\n")
+        local stub_dd = bin .. "/dd"
+        write_file(stub_dd, "#!/bin/sh\ncat " .. Util.shell_escape(audio_path) .. "\n")
+        local stub_gst = bin .. "/gst-launch-1.0"
+        write_file(stub_gst,
+            "#!/bin/sh\n"
+            .. "echo $$ > " .. Util.shell_escape(gst_pid_file) .. "\n"
+            .. "n=$(cat " .. Util.shell_escape(count_file) .. ")\n"
+            .. "echo $((n + 1)) > " .. Util.shell_escape(count_file) .. "\n"
+            .. "trap 'exit 0' TERM\nexec sleep 30\n")
+        os.execute("chmod +x " .. Util.shell_escape(stub_date) .. " "
+            .. Util.shell_escape(stub_dd) .. " " .. Util.shell_escape(stub_gst))
+
+        local ok, err = pcall(function()
+            local spawn = string.format(
+                "PATH=%s:$PATH KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s "
+                .. "KOAUDIO_URL=%s KOAUDIO_KIND=file KOAUDIO_SINK=fakesink "
+                .. "KOAUDIO_VOLUME=70 KOAUDIO_FETCH=none KOAUDIO_START=10 "
+                .. "KOAUDIO_BYTE_RATE=16000 sh %s >/dev/null 2>&1 & echo $! >%s",
+                Util.shell_escape(bin),
+                Util.shell_escape(status_path),
+                Util.shell_escape(cmd_path),
+                Util.shell_escape(log_path),
+                Util.shell_escape(audio_path),
+                Util.shell_escape(SCRIPT),
+                Util.shell_escape(pid_path)
+            )
+            os.execute("sh -c " .. Util.shell_escape(spawn))
+
+            local function read_status()
+                return Util.parse_status(Util.read_file(status_path))
+            end
+
+            assert_.truthy(wait_for(function()
+                local s = read_status()
+                return s and s.state == "playing"
+            end, 5), "file never reached playing")
+
+            -- Advance 12s -> paused at 22s.
+            write_file(now_file, "112\n")
+            write_file(cmd_path, "1 pause\n")
+            local paused = wait_for(function()
+                local s = read_status()
+                return s and s.seq == "1" and s.state == "paused" and s
+            end, 5)
+            assert_.truthy(paused, "file never paused")
+            assert_.equal("22", paused.elapsed)
+
+            -- Kill the paused pipeline wrapper (and its child) so resume must
+            -- restart it via start_pipeline.
+            local gst_pid = tonumber((Util.read_file(gst_pid_file) or ""):match("%d+"))
+            assert_.truthy(gst_pid, "gst pid missing")
+            local p = io.popen("ps -o ppid= -p " .. tostring(gst_pid) .. " 2>/dev/null")
+            local wrapper_pid = p and tonumber((p:read("*a") or ""):match("%d+"))
+            if p then p:close() end
+            os.execute("kill -KILL " .. tostring(gst_pid) .. " 2>/dev/null")
+            if wrapper_pid and wrapper_pid > 1 then
+                os.execute("kill -KILL " .. tostring(wrapper_pid) .. " 2>/dev/null")
+            end
+            wait_for(function()
+                return not Util.pid_alive(gst_pid) and (not wrapper_pid or not Util.pid_alive(wrapper_pid))
+            end, 5)
+
+            -- Wait for control script's new pipeline on resume.
+            write_file(now_file, "200\n")
+            local handle = assert(io.open(cmd_path, "a"))
+            handle:write("2 resume\n")
+            handle:close()
+
+            local resumed = wait_for(function()
+                local s = read_status()
+                local n = tonumber((Util.read_file(count_file) or ""):match("%d+"))
+                return s and s.seq == "2" and n and n >= 2 and (s.state == "playing" or s.state == "buffering") and s
+            end, 5)
+            assert_.truthy(resumed, "pipeline never restarted on resume")
+
+            local playing = wait_for(function()
+                local s = read_status()
+                return s and s.seq == "2" and s.state == "playing" and s
+            end, 5)
+            assert_.truthy(playing, "restarted pipeline never reached playing")
+            assert_.equal("22", playing.elapsed,
+                "resuming a dead paused file must restore PAUSED_AT instead of restarting at START=10")
+        end)
+
+        local pid = tonumber((Util.read_file(pid_path) or ""):match("%d+"))
+        if pid then
+            local handle = io.open(cmd_path, "a")
+            if handle then handle:write("3 stop\n") handle:close() end
+            wait_for(function() return not Util.pid_alive(pid) end, 5)
+            if Util.pid_alive(pid) then os.execute("kill -KILL " .. tostring(pid) .. " 2>/dev/null") end
+        end
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+end)
