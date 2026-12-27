@@ -71,7 +71,8 @@ local function parse_offset(text)
     if sign then
         if tonumber(minutes) > 59 then return 0 end
         local seconds = tonumber(hours) * 3600 + tonumber(minutes) * 60
-        if seconds > 14 * 3600 then return 0 end
+        local limit = (sign == "-") and 12 * 3600 or 14 * 3600
+        if seconds > limit then return 0 end
         return (sign == "-") and -seconds or seconds
     end
     local zone = ZONES[text:lower()]
