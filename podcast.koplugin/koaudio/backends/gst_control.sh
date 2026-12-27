@@ -174,11 +174,15 @@ signal_pipeline() {
     # did not, including a setsid that chose to fork rather than exec. Signals
     # to processes that are already gone are free, so trying both costs nothing
     # and leaving an orphan holding the A2DP socket costs everything.
-    kill "-$sig" -- "-$GST_PID" 2>/dev/null
-    kill "-$sig" "$GST_PID" 2>/dev/null
+    # Omit `--`: both dash and busybox sh reject `kill -SIG -- -PID`.
+    if [ "$HAVE_SETSID" = 1 ]; then
+        kill "-$sig" "-$GST_PID" 2>/dev/null
+    fi
     # /proc rather than `ps -o`: Kobo's busybox ps takes no format options, so
     # parsing its columns would work on the desktop and quietly do nothing on
-    # the device -- which is exactly where the orphan matters.
+    # the device -- which is exactly where the orphan matters. Signal children
+    # before $GST_PID so a dying wrapper shell cannot reparent them to PID 1
+    # before they receive SIGCONT/SIGTERM.
     for stat in /proc/[0-9]*/stat; do
         [ -r "$stat" ] || continue
         # "pid (comm) state ppid ...", and comm can contain spaces, so cut after
@@ -188,16 +192,27 @@ signal_pipeline() {
         child="${stat#/proc/}"
         kill "-$sig" "${child%/stat}" 2>/dev/null
     done
+    kill "-$sig" "$GST_PID" 2>/dev/null
+}
+
+pipeline_group_alive() {
+    [ -n "$GST_PID" ] || return 1
+    kill -0 "$GST_PID" 2>/dev/null && return 0
+    [ "$HAVE_SETSID" = 1 ] && kill -0 "-$GST_PID" 2>/dev/null
 }
 
 stop_pipeline() {
     if [ -n "$GST_PID" ]; then
         signal_pipeline TERM
-        # Poll for the exit rather than sleeping a flat second: this runs on
-        # every seek, and a second of dead air per seek is the difference
-        # between a scrubber that feels broken and one that does not.
+        # A file pipeline paused with SIGSTOP cannot handle SIGTERM until
+        # SIGCONT wakes it; without CONT it stalls until SIGKILL below.
+        signal_pipeline CONT
+        # Poll the whole process group, not just the wrapper shell $GST_PID:
+        # `sh -c` exits immediately on SIGTERM while gst-launch is still
+        # running its own clean shutdown, and jumping straight to SIGKILL
+        # would cut that teardown short.
         i=0
-        while [ "$i" -lt 10 ] && kill -0 "$GST_PID" 2>/dev/null; do
+        while [ "$i" -lt 10 ] && pipeline_group_alive; do
             sleep 0.1 2>/dev/null || sleep 1
             i=$((i + 1))
         done
@@ -266,17 +281,21 @@ apply_command() {
             ;;
         resume)
             if [ "$PAUSED" = 1 ]; then
+                PAUSED=0
                 if [ "$KIND" = file ] && pipeline_alive; then
                     signal_pipeline CONT
                     # The clock ran while we were stopped; rebase it so elapsed
                     # does not jump by the length of the pause.
                     OFFSET="$PAUSED_AT"
                     STARTED_AT=$(now)
+                    set_state playing
                 else
-                    start_pipeline
+                    [ "$KIND" = file ] && OFFSET="$PAUSED_AT"
+                    if ! start_pipeline; then
+                        [ "$STATE" = error ] || set_state error
+                        WANT_EXIT=1
+                    fi
                 fi
-                PAUSED=0
-                set_state playing
             fi
             ;;
         seek)
@@ -333,14 +352,27 @@ while [ "$WANT_EXIT" = 0 ]; do
         if pipeline_alive; then
             [ "$STATE" = buffering ] && set_state playing
         else
-            # It ended. For a file that is the end of the episode; for a stream
-            # it is the link dropping, which the controller retries.
-            if [ "$KIND" = file ]; then
+            # It ended. Reap the pipeline so its exit status distinguishes
+            # normal file EOF (0) from a failed file pipeline (non-zero); for a
+            # stream any exit is the link dropping, which the controller retries.
+            rc=1
+            if [ -n "$GST_PID" ]; then
+                wait "$GST_PID" 2>/dev/null
+                rc=$?
+                GST_PID=""
+            fi
+            if [ "$KIND" = file ] && [ "$rc" -eq 0 ]; then
                 STATE=stopped
                 break
             fi
-            ERROR="$(tail -c 400 "$LOG" 2>/dev/null | tr '\n' ' ')"
-            [ -z "$ERROR" ] && ERROR="the stream ended"
+            ERROR="$(tail -c 400 "$LOG" 2>/dev/null | tr '\r\n' '  ')"
+            if [ -z "$ERROR" ]; then
+                if [ "$KIND" = file ]; then
+                    ERROR="playback failed"
+                else
+                    ERROR="the stream ended"
+                fi
+            fi
             set_state error
             break
         fi
