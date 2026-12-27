@@ -47,6 +47,7 @@ local specs = {
     "abs_progress_spec",
     "abs_books_spec",
     "mpv_control_spec",
+    "gst_control_spec",
     "fuzz_spec",
 }
 
