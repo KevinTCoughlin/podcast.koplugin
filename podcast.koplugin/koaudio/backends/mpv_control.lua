@@ -20,6 +20,7 @@ Paths come in via environment variables set by the spawning process.
 
 local status_path = os.getenv("KOAUDIO_STATUS")
 local command_path = os.getenv("KOAUDIO_COMMAND")
+local item_kind = os.getenv("KOAUDIO_KIND") or "stream"
 
 local last_seq = 0
 
@@ -121,14 +122,18 @@ mp.add_periodic_timer(0.25, poll_commands)
 
 mp.register_event("end-file", function(event)
     if not status_path then return end
-    -- Distinguish "the stream dropped" from "we were told to quit": the former
-    -- is an error the UI must surface, the latter is a normal teardown.
-    local state = (event and event.reason == "quit") and "stopped" or "error"
-    local reason = (event and event.error) or ""
+    -- Distinguish "the stream dropped" from a normal teardown (requested quit,
+    -- or a local file reaching end-of-file): the former is an error the UI must
+    -- surface, the latter ends cleanly as stopped.
+    local reason = event and event.reason
+    local stopped = reason == "quit" or (item_kind == "file" and reason == "eof")
+    local state = stopped and "stopped" or "error"
+    local err = (event and (event.error or event.file_error)) or ""
     local f = io.open(status_path .. ".tmp", "w")
     if f then
-        f:write("state=", clean(state), "\nerror=", clean(reason),
-            "\nseq=", clean(last_seq), "\n")
+        f:write("state=", clean(state))
+        if state == "error" then f:write("\nerror=", clean(err)) end
+        f:write("\nseq=", clean(last_seq), "\n")
         f:close()
         os.rename(status_path .. ".tmp", status_path)
     end
