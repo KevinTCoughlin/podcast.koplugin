@@ -102,9 +102,9 @@ function Opml.to_utf8(document)
     -- No BOM, but an XML declaration naming a single-byte encoding.
     local declaration = document:match("^%s*<%?xml[^>]*%?>")
     local encoding = declaration and declaration:lower():match("encoding%s*=%s*[\"']([^\"']+)")
-    if encoding == "iso-8859-1" or encoding == "latin1" or encoding == "latin-1"
-        or encoding == "windows-1252" or encoding == "cp1252" then
-        return from_latin1(document)
+    if (encoding == "iso-8859-1" or encoding == "latin1" or encoding == "latin-1"
+        or encoding == "windows-1252" or encoding == "cp1252") and not Xml.is_utf8(document) then
+        return Xml.from_cp1252(document)
     end
     return document
 end

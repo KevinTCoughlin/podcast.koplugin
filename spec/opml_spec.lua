@@ -103,6 +103,18 @@ describe("Opml.parse", function()
         assert_.equal("Caf\195\169", result.feeds[1].title)
     end)
 
+    it("keeps valid UTF-8 intact when an OPML file misdeclares Latin-1", function()
+        local result = Opml.parse('<?xml version="1.0" encoding="ISO-8859-1"?>' ..
+            '<opml><body><outline text="Caf\195\169" xmlUrl="http://a.example/f"/></body></opml>')
+        assert_.equal("Caf\195\169", result.feeds[1].title)
+    end)
+
+    it("decodes Windows-1252 bytes in 0x80-0x9F instead of turning them into control chars", function()
+        local result = Opml.parse('<?xml version="1.0" encoding="windows-1252"?>' ..
+            '<opml><body><outline text="Bob\146s \151 Show" xmlUrl="http://a.example/f"/></body></opml>')
+        assert_.equal("Bob\226\128\153s \226\128\148 Show", result.feeds[1].title)
+    end)
+
     it("replaces broken UTF-8 in a title rather than passing it on", function()
         local result = Opml.parse('<opml><body><outline text="A\255B\195" ' ..
             'xmlUrl="http://a.example/f"/></body></opml>')
