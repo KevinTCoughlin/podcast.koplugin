@@ -449,3 +449,101 @@ describe("Fetch (curl) option terminator and protocol restriction", function()
         if not ok then error(err, 0) end
     end)
 end)
+
+describe("Fetch (luasocket) protocol restriction", function()
+    local function with_split_sockets(routes, body)
+        local calls = {}
+        local function make_client(name)
+            return { request = function(params)
+                calls[#calls + 1] = { client = name, url = params.url }
+                local route = routes[params.url]
+                if not route then return nil, "connection refused" end
+                if route.body then params.sink(route.body) end
+                if params.sink then params.sink(nil) end
+                return 1, route.code, route.headers or {}
+            end }
+        end
+        local saved = {}
+        local fakes = {
+            ["socketutil"] = { set_timeout = function() end, reset_timeout = function() end },
+            ["ltn12"] = { sink = { table = function(t)
+                return function(chunk) if chunk then t[#t + 1] = chunk end return 1 end
+            end } },
+            ["socket.http"] = make_client("http"),
+            ["ssl.https"] = make_client("https"),
+        }
+        for name, fake in pairs(fakes) do
+            saved[name] = package.loaded[name]
+            package.loaded[name] = fake
+        end
+        local ok, err = pcall(body, Fetch.new("koreader", { user_agent = "spec" }), calls)
+        for name in pairs(fakes) do package.loaded[name] = saved[name] end
+        if not ok then error(err, 0) end
+    end
+
+    it("refuses non-http(s) URLs in get without calling a client", function()
+        for _, bad in ipairs({ "file:///etc/passwd", "ftp://x.org/feed", "javascript:alert(1)", "http:///empty" }) do
+            with_split_sockets({}, function(fetch, calls)
+                local body, err = fetch:get(bad)
+                assert_.nil_(body)
+                assert_.equal("unsupported protocol", err)
+                assert_.len(0, calls, "client called for " .. bad)
+            end)
+        end
+    end)
+
+    it("refuses redirects to non-http(s) schemes in get", function()
+        for _, target in ipairs({ "file:///etc/passwd", "ftp://evil.org/feed" }) do
+            with_split_sockets({
+                ["https://x.org/feed"] = { code = 302, headers = { location = target } },
+            }, function(fetch, calls)
+                local body, err, code = fetch:get("https://x.org/feed")
+                assert_.nil_(body)
+                assert_.equal("unsupported protocol", err)
+                assert_.equal(302, code)
+                assert_.len(1, calls, "followed redirect to " .. target)
+            end)
+        end
+    end)
+
+    it("routes uppercase HTTPS redirects and URLs through ssl.https", function()
+        with_split_sockets({
+            ["http://x.org/feed"] = { code = 301, headers = { location = "HTTPS://x.org/feed" } },
+            ["HTTPS://x.org/feed"] = { code = 200, body = "ok" },
+        }, function(fetch, calls)
+            local body, err = fetch:get("http://x.org/feed")
+            assert_.nil_(err)
+            assert_.equal("ok", body)
+            assert_.len(2, calls)
+            assert_.equal("http", calls[1].client)
+            assert_.equal("https", calls[2].client)
+        end)
+    end)
+
+    it("refuses non-http(s) URLs in download without creating the file or calling a client", function()
+        local path = os.tmpname() .. "-proto.mp3"
+        os.remove(path)
+        with_split_sockets({}, function(fetch, calls)
+            local size, err = fetch:download("file:///etc/passwd", path)
+            assert_.equal(0, size)
+            assert_.equal("unsupported protocol", err)
+            assert_.len(0, calls)
+            assert_.nil_(io.open(path, "rb"))
+        end)
+    end)
+
+    it("routes uppercase HTTPS download URLs through ssl.https", function()
+        local path = os.tmpname() .. "-proto-https.mp3"
+        os.remove(path)
+        with_split_sockets({
+            ["HTTPS://x.org/ep.mp3"] = { code = 200, body = "audio" },
+        }, function(fetch, calls)
+            local size, err = fetch:download("HTTPS://x.org/ep.mp3", path)
+            assert_.nil_(err)
+            assert_.equal(5, size)
+            assert_.len(1, calls)
+            assert_.equal("https", calls[1].client)
+        end)
+        os.remove(path)
+    end)
+end)
