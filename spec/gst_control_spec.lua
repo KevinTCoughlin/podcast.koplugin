@@ -368,4 +368,104 @@ describe("gst_control.sh file exit status and paused teardown", function()
         os.execute("rm -rf " .. Util.shell_escape(dir))
         if not ok then error(err, 0) end
     end)
+
+    it("ignores invalid or empty seek, seek_to and volume arguments without crashing", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-badargs-" .. tostring(os.time())
+        local bin = dir .. "/bin"
+        local status_path = dir .. "/status"
+        local cmd_path = dir .. "/cmd"
+        local log_path = dir .. "/log"
+        local pid_path = dir .. "/pid"
+        local audio_path = dir .. "/episode.mp3"
+
+        os.execute("mkdir -p " .. Util.shell_escape(bin))
+        write_file(cmd_path, "")
+        write_file(audio_path, string.rep("x", 1024))
+
+        local stub_gst = bin .. "/gst-launch-1.0"
+        write_file(stub_gst, "#!/bin/sh\ntrap 'exit 0' TERM\nexec sleep 30\n")
+        os.execute("chmod +x " .. Util.shell_escape(stub_gst))
+
+        local ok, err = pcall(function()
+            local spawn = string.format(
+                "PATH=%s:$PATH KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s "
+                .. "KOAUDIO_URL=%s KOAUDIO_KIND=file KOAUDIO_SINK=fakesink "
+                .. "KOAUDIO_VOLUME=70 KOAUDIO_FETCH=none KOAUDIO_START=10 "
+                .. "KOAUDIO_BYTE_RATE=4096 sh %s >/dev/null 2>&1 & echo $! >%s",
+                Util.shell_escape(bin),
+                Util.shell_escape(status_path),
+                Util.shell_escape(cmd_path),
+                Util.shell_escape(log_path),
+                Util.shell_escape(audio_path),
+                Util.shell_escape(SCRIPT),
+                Util.shell_escape(pid_path)
+            )
+            os.execute("sh -c " .. Util.shell_escape(spawn))
+
+            local function read_status()
+                return Util.parse_status(Util.read_file(status_path))
+            end
+
+            assert_.truthy(wait_for(function()
+                local s = read_status()
+                return s and s.state == "playing"
+            end, 5), "pipeline never reached playing state")
+
+            local handle = assert(io.open(cmd_path, "a"))
+            handle:write("1 seek abc\n")
+            handle:write("2 seek nan\n")
+            handle:write("3 seek\n")
+            handle:write("4 seek_to\n")
+            handle:write("5 seek_to abc\n")
+            handle:write("6 volume abc\n")
+            handle:write("7 volume nan\n")
+            handle:write("8 volume 150\n")
+            handle:close()
+
+            local s = wait_for(function()
+                local st = read_status()
+                return st and tonumber(st.seq) == 8 and st
+            end, 5)
+            assert_.truthy(s, "control script stopped responding after bad numeric args")
+            assert_.equal("playing", s.state)
+            assert_.equal("100", s.volume)
+            local elapsed = tonumber(s.elapsed) or 0
+            assert_.truthy(elapsed >= 10, "invalid seek_to must not reset OFFSET below 10, got " .. tostring(elapsed))
+        end)
+
+        local pid = tonumber((Util.read_file(pid_path) or ""):match("%d+"))
+        if pid then
+            local handle = io.open(cmd_path, "a")
+            if handle then handle:write("9 stop\n") handle:close() end
+            wait_for(function() return not Util.pid_alive(pid) end, 5)
+            if Util.pid_alive(pid) then os.execute("kill -KILL " .. tostring(pid) .. " 2>/dev/null") end
+        end
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+
+    it("rejects non-finite seek offsets and ignores NaN volume in GstBackend", function()
+        local GstBackend = require("koaudio.backends.gstreamer")
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-nan-" .. tostring(os.time())
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local b = GstBackend.new{ runtime_dir = dir }
+        b.pid = 1
+        b.item = { url = "/tmp/x.mp3", kind = "file" }
+        b.byte_rate = 16000
+        b.volume = 55
+        os.remove(b.command_path)
+        local ok, err = pcall(function()
+            assert_.falsy(b:seek(0 / 0))
+            assert_.falsy(b:seek(math.huge))
+            assert_.falsy(b:seek(-math.huge))
+            assert_.falsy(b:seek_to(0 / 0))
+            assert_.falsy(b:seek_to(math.huge))
+            assert_.falsy(b:seek_to(-math.huge))
+            b:set_volume(0 / 0)
+            assert_.equal(55, b.volume)
+            assert_.equal("", Util.read_file(b.command_path) or "")
+        end)
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
 end)
