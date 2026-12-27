@@ -345,10 +345,20 @@ end
 function GstBackend:pause() return self:send("pause") end
 function GstBackend:resume() return self:send("resume") end
 
+local function finite_number(value)
+    value = tonumber(value)
+    if not value or value ~= value or value == math.huge or value == -math.huge then
+        return nil
+    end
+    return value
+end
+
 --- Accepted and recorded, but it cannot take effect until the pipeline is next
 -- built. Saying so beats a silent no-op.
 function GstBackend:set_volume(level)
-    level = Util.clamp(tonumber(level) or self.volume, 0, 100)
+    level = finite_number(level)
+    if not level then return false, "invalid volume" end
+    level = Util.clamp(level, 0, 100)
     self.volume = level
     return self:send("volume", level)
 end
@@ -366,13 +376,17 @@ end
 function GstBackend:seek(seconds)
     local why = seek_refusal(self)
     if why then return false, why end
-    return self:send("seek", math.floor(tonumber(seconds) or 0))
+    seconds = finite_number(seconds)
+    if not seconds then return false, "invalid seek offset" end
+    return self:send("seek", math.floor(seconds))
 end
 
 function GstBackend:seek_to(seconds)
     local why = seek_refusal(self)
     if why then return false, why end
-    return self:send("seek_to", math.floor(tonumber(seconds) or 0))
+    seconds = finite_number(seconds)
+    if not seconds then return false, "invalid seek offset" end
+    return self:send("seek_to", math.floor(seconds))
 end
 
 --- Non-blocking: one file read, as the interface requires.

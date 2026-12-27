@@ -241,8 +241,32 @@ current_position() {
     fi
 }
 
+# Prints a canonical base-10 signed integer (optional "-", leading zeros
+# stripped, max 10 digits), or returns 1 for anything else (empty, non-digits,
+# "nan", "inf", etc.). Avoids dash/bash arithmetic crashes under `set -u` and
+# leading-zero octal traps like "08".
+normalize_int() {
+    case "${1:-}" in
+        ''|'-') return 1 ;;
+        -*) _sign="-"; _val="${1#-}" ;;
+        *) _sign=""; _val="$1" ;;
+    esac
+    case "$_val" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    while [ "${#_val}" -gt 1 ]; do
+        case "$_val" in
+            0*) _val="${_val#0}" ;;
+            *) break ;;
+        esac
+    done
+    [ "${#_val}" -le 10 ] || return 1
+    [ "$_val" = "0" ] && _sign=""
+    printf '%s%s\n' "$_sign" "$_val"
+}
+
 restart_at() {
-    OFFSET="$1"
+    OFFSET=$(normalize_int "$1") || OFFSET=0
     [ "$OFFSET" -lt 0 ] && OFFSET=0
     PAUSED=0
     # Say so before tearing anything down. A restart takes about a second, and
@@ -300,19 +324,26 @@ apply_command() {
             ;;
         seek)
             if [ "$KIND" = file ] && [ "$BYTE_RATE" -gt 0 ]; then
-                restart_at $(( $(current_position) + arg ))
+                delta=$(normalize_int "$arg") || return 0
+                restart_at $(( $(current_position) + delta ))
             fi
             ;;
         seek_to)
             if [ "$KIND" = file ] && [ "$BYTE_RATE" -gt 0 ]; then
-                restart_at "$arg"
+                target=$(normalize_int "$arg") || return 0
+                restart_at "$target"
             fi
             ;;
         volume)
             # No control channel means no live volume change: the value is baked
             # into the pipeline. Record it so the next start uses it, and so the
             # status file tells the UI the truth about what is set.
-            VOLUME="$arg"
+            if level=$(normalize_int "$arg"); then
+                if [ "$level" -lt 0 ]; then level=0
+                elif [ "$level" -gt 100 ]; then level=100
+                fi
+                VOLUME="$level"
+            fi
             write_status
             ;;
         loadfile)
