@@ -132,6 +132,88 @@ describe("mpv_control playback speed", function()
         assert_.equal("1.500", status.speed)
         assert_.equal("90", status.elapsed)
     end)
+
+    it("ignores non-finite volume, seek and seek_to commands in mpv_control", function()
+        local properties = { volume = 65, speed = 1 }
+        local commands = STATUS .. ".command"
+        local recorded = {}
+        local timers = {}
+        local mp = {
+            get_property_native = function() return {} end,
+            get_property_bool = function(name) return properties[name] == true end,
+            get_property = function(name) return properties[name] end,
+            get_property_number = function(name) return properties[name] end,
+            set_property_bool = function(name, value) properties[name] = value end,
+            set_property_number = function(name, value) properties[name] = value end,
+            commandv = function(...) recorded[#recorded + 1] = { ... } end,
+            observe_property = function() end,
+            add_periodic_timer = function(_, fn) timers[#timers + 1] = fn end,
+            register_event = function() end,
+        }
+        local fake_os = setmetatable({
+            getenv = function(name)
+                if name == "KOAUDIO_STATUS" then return STATUS end
+                if name == "KOAUDIO_COMMAND" then return commands end
+            end,
+        }, { __index = os })
+        local chunk = assert(loadfile(SCRIPT))
+        setfenv(chunk, setmetatable({ mp = mp, os = fake_os }, { __index = _G }))
+        chunk()
+
+        local handle = assert(io.open(commands, "w"))
+        handle:write("1 volume nan\n2 volume inf\n3 volume -inf\n4 seek nan\n5 seek inf\n6 seek_to -inf\n7 volume 80\n8 seek 15\n")
+        handle:close()
+        timers[2]()
+        os.remove(commands)
+        os.remove(STATUS)
+
+        assert_.equal(80, properties.volume, "non-finite volume must be ignored")
+        assert_.equal(1, #recorded, "non-finite seek/seek_to must be ignored")
+        assert_.equal("seek", recorded[1][1])
+        assert_.equal("15", recorded[1][2])
+        assert_.equal("relative", recorded[1][3])
+    end)
+
+    it("rejects non-finite volume, speed, seek and seek_to in MpvBackend and NaN in Player:set_volume", function()
+        local Mpv = require("koaudio.backends.mpv")
+        local Player = require("koaudio.player")
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-mpv-nan-" .. tostring(os.time())
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local b = Mpv.new{ runtime_dir = dir }
+        b.pid = 1
+        b.volume = 55
+        b.speed = 1.25
+        os.remove(b.command_path)
+        local real_execute = os.execute
+        local seen_cmd
+        local ok, err = pcall(function()
+            assert_.falsy(b:set_volume(0 / 0))
+            assert_.falsy(b:set_volume(math.huge))
+            assert_.falsy(b:set_volume(-math.huge))
+            assert_.falsy(b:set_speed(0 / 0))
+            assert_.falsy(b:set_speed(math.huge))
+            assert_.falsy(b:seek(0 / 0))
+            assert_.falsy(b:seek(math.huge))
+            assert_.falsy(b:seek_to(-math.huge))
+            assert_.equal(55, b.volume)
+            assert_.equal(1.25, b.speed)
+            assert_.equal("", Util.read_file(b.command_path) or "")
+
+            os.execute = function(cmd) seen_cmd = cmd; return 0 end
+            b.pid = nil
+            b:play({ url = "/tmp/ep.mp3", kind = "file" }, { volume = 0 / 0, speed = 0 / 0 })
+            assert_.contains(seen_cmd, "--volume=55")
+            assert_.contains(seen_cmd, "--speed=1.000")
+            os.execute = real_execute
+
+            local player = Player.new{ backend_instance = b, volume = 60 }
+            assert_.equal(60, player:set_volume(0 / 0))
+            assert_.equal(60, player.volume)
+        end)
+        os.execute = real_execute
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
 end)
 
 describe("koaudio Util.pid_alive", function()

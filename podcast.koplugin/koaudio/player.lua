@@ -161,7 +161,8 @@ function Player:toggle()
 end
 
 function Player:set_volume(level)
-    level = tonumber(level) or self.volume
+    level = tonumber(level)
+    if not level or level ~= level then level = self.volume end
     if level < 0 then level = 0 elseif level > 100 then level = 100 end
     self.volume = level
     if self.backend and self.backend.set_volume then

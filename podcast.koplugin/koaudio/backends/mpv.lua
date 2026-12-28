@@ -95,6 +95,14 @@ end
 
 MpvBackend.header_fields = header_fields
 
+local function finite_number(value)
+    value = tonumber(value)
+    if not value or value ~= value or value == math.huge or value == -math.huge then
+        return nil
+    end
+    return value
+end
+
 function MpvBackend:play(item, opts)
     if not item or not item.url or item.url == "" then
         return false, "no URL"
@@ -122,12 +130,15 @@ function MpvBackend:play(item, opts)
     os.remove(self.status_path)
     self.seq = 0
 
+    local volume = Util.clamp(finite_number(opts.volume) or finite_number(self.volume) or 70, 0, 100)
+    local speed = Util.clamp(finite_number(opts.speed) or 1, 0.25, 4)
+
     local args = {
         "--no-video",
         "--really-quiet",
         "--no-terminal",
         "--idle=no",
-        "--volume=" .. tostring(Util.clamp(opts.volume or self.volume, 0, 100)),
+        "--volume=" .. tostring(volume),
         -- A live stream that stalls should recover rather than end the file.
         "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
         "--script=" .. Util.shell_escape(CONTROL_SCRIPT),
@@ -135,7 +146,7 @@ function MpvBackend:play(item, opts)
         -- second is not at 1x. Pitch correction is mpv's default (scaletempo2
         -- inserted when the rate is not 1); said explicitly so a user mpv.conf
         -- cannot turn a podcast into chipmunks.
-        "--speed=" .. string.format("%.3f", Util.clamp(tonumber(opts.speed) or 1, 0.25, 4)),
+        "--speed=" .. string.format("%.3f", speed),
         "--audio-pitch-correction=yes",
     }
     if include then args[#args + 1] = "--include=" .. Util.shell_escape(include) end
@@ -170,8 +181,8 @@ function MpvBackend:play(item, opts)
         return false, "failed to start mpv (see " .. self.log_path .. ")"
     end
     self.pid = pid
-    self.volume = opts.volume or self.volume
-    self.speed = Util.clamp(tonumber(opts.speed) or 1, 0.25, 4)
+    self.volume = volume
+    self.speed = speed
     return true
 end
 
@@ -192,7 +203,9 @@ function MpvBackend:pause() return self:send("pause") end
 function MpvBackend:resume() return self:send("resume") end
 
 function MpvBackend:set_volume(level)
-    level = Util.clamp(tonumber(level) or self.volume, 0, 100)
+    level = finite_number(level)
+    if not level then return false, "invalid volume" end
+    level = Util.clamp(level, 0, 100)
     self.volume = level
     return self:send("volume", level)
 end
@@ -200,15 +213,25 @@ end
 --- Playback rate, pitch kept. `elapsed` in the status file stays media time
 -- (mpv's time-pos), so positions and seeks need no conversion.
 function MpvBackend:set_speed(rate)
-    rate = Util.clamp(tonumber(rate) or self.speed, 0.25, 4)
+    rate = finite_number(rate)
+    if not rate then return false, "invalid speed" end
+    rate = Util.clamp(rate, 0.25, 4)
     self.speed = rate
     return self:send("speed", string.format("%.3f", rate))
 end
 
 --- Relative seek, in seconds. Meaningless on a live stream; the caller checks
 -- capabilities and the item kind before offering it.
-function MpvBackend:seek(seconds) return self:send("seek", tonumber(seconds) or 0) end
-function MpvBackend:seek_to(seconds) return self:send("seek_to", tonumber(seconds) or 0) end
+function MpvBackend:seek(seconds)
+    seconds = finite_number(seconds)
+    if not seconds then return false, "invalid seek offset" end
+    return self:send("seek", seconds)
+end
+function MpvBackend:seek_to(seconds)
+    seconds = finite_number(seconds)
+    if not seconds then return false, "invalid seek offset" end
+    return self:send("seek_to", seconds)
+end
 
 --- Non-blocking. Returns the parsed status table, or nil when there is nothing
 -- to report yet (mpv still starting, or no player at all).
