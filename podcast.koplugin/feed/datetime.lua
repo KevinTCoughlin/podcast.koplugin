@@ -98,8 +98,9 @@ function DateTime.parse_rfc822(text)
     if not month then return nil end
     -- Three digits is RFC 2822's obsolete form: 1900 plus it.
     if #year == 3 then return nil end
+    local short_year = #year == 2
     year = tonumber(year)
-    if year < 100 then year = year + (year < 50 and 2000 or 1900) end
+    if short_year then year = year + (year < 50 and 2000 or 1900) end
     return to_epoch(year, month, tonumber(day),
         tonumber(hour) or 0, tonumber(minute) or 0, tonumber(second) or 0,
         parse_offset(zone))
