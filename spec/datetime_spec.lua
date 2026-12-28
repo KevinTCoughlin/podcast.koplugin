@@ -138,6 +138,10 @@ describe("DateTime.parse, forms feeds use that the RFCs do not", function()
         assert_.equal(REFERENCE, DateTime.parse("  tue,15 Jan 2026 04:47:54 +0000"))
     end)
 
+    it("preserves leading zeros when distinguishing four-digit years from short years", function()
+        assert_.equal(DateTime.parse("0099-01-01"), DateTime.parse("01 Jan 0099 00:00 GMT"))
+    end)
+
     it("reads RFC 822's two-digit year", function()
         assert_.equal(REFERENCE, DateTime.parse("Tue, 15 Jan 26 04:47:54 +0000"))
         assert_.equal(14 * 86400 + 4 * 3600 + 47 * 60 + 54, DateTime.parse("Thu, 15 Jan 70 04:47:54 +0000"))
