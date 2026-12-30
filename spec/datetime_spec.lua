@@ -13,6 +13,10 @@ describe("DateTime.parse_rfc822", function()
         assert_.equal(REFERENCE, DateTime.parse("Tue, 15 Jan 2026 03:47:54 -0100"))
     end)
 
+    it("keeps the numeric offset before a trailing RSS comment", function()
+        assert_.equal(0, DateTime.parse("01 Jan 1970 01:00:00 +0100 (CET)"))
+    end)
+
     it("applies the named zones still found in feeds", function()
         assert_.equal(REFERENCE, DateTime.parse("15 Jan 2026 04:47:54 GMT"))
         assert_.equal(REFERENCE + 86400, DateTime.parse("15 Jan 2026 23:47:54 EST"))
