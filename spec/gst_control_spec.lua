@@ -566,4 +566,103 @@ describe("gst_control.sh file exit status and paused teardown", function()
         os.execute("rm -rf " .. Util.shell_escape(dir))
         if not ok then error(err, 0) end
     end)
+
+    it("clamps forward seek past 10 digits instead of resetting OFFSET to 0 and avoids dd skip overflow", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-overflow-" .. tostring(os.time())
+        local bin = dir .. "/bin"
+        local status_path = dir .. "/status"
+        local cmd_path = dir .. "/cmd"
+        local log_path = dir .. "/log"
+        local pid_path = dir .. "/pid"
+        local audio_path = dir .. "/episode.mp3"
+        local dd_calls = dir .. "/dd-calls"
+
+        os.execute("mkdir -p " .. Util.shell_escape(bin))
+        write_file(cmd_path, "")
+        write_file(audio_path, string.rep("x", 1024))
+
+        local stub_dd = bin .. "/dd"
+        write_file(stub_dd, "#!/bin/sh\necho \"$*\" >> " .. Util.shell_escape(dd_calls) .. "\ncat " .. Util.shell_escape(audio_path) .. "\n")
+        local stub_gst = bin .. "/gst-launch-1.0"
+        write_file(stub_gst, "#!/bin/sh\ntrap 'exit 0' TERM\nexec sleep 30\n")
+        os.execute("chmod +x " .. Util.shell_escape(stub_dd) .. " " .. Util.shell_escape(stub_gst))
+
+        local ok, err = pcall(function()
+            local spawn = string.format(
+                "PATH=%s:$PATH KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s "
+                .. "KOAUDIO_URL=%s KOAUDIO_KIND=file KOAUDIO_SINK=fakesink "
+                .. "KOAUDIO_VOLUME=70 KOAUDIO_FETCH=none KOAUDIO_START=9999999990 "
+                .. "KOAUDIO_BYTE_RATE=9999999999 sh %s >/dev/null 2>&1 & echo $! >%s",
+                Util.shell_escape(bin),
+                Util.shell_escape(status_path),
+                Util.shell_escape(cmd_path),
+                Util.shell_escape(log_path),
+                Util.shell_escape(audio_path),
+                Util.shell_escape(SCRIPT),
+                Util.shell_escape(pid_path)
+            )
+            os.execute("sh -c " .. Util.shell_escape(spawn))
+
+            local function read_status()
+                return Util.parse_status(Util.read_file(status_path))
+            end
+
+            assert_.truthy(wait_for(function()
+                local s = read_status()
+                return s and s.state == "playing"
+            end, 5), "pipeline never reached playing state")
+
+            local handle = assert(io.open(cmd_path, "a"))
+            handle:write("1 seek 50\n")
+            handle:close()
+
+            local after = wait_for(function()
+                local s = read_status()
+                return s and s.seq == "1" and s.state == "playing" and s
+            end, 5)
+            assert_.truthy(after, "pipeline never resumed after forward seek")
+            local elapsed = tonumber(after.elapsed) or 0
+            assert_.truthy(elapsed >= 9999999999,
+                "forward seek past 10 digits must clamp to 9999999999 instead of resetting to 0, got " .. tostring(elapsed))
+
+            local skips = Util.read_file(dd_calls) or ""
+            assert_.falsy(skips:find("skip=-", 1, true), "dd skip overflowed negative: " .. skips)
+            assert_.falsy(skips:find("skip=0 ", 1, true), "dd skip overflowed to zero: " .. skips)
+        end)
+
+        local pid = tonumber((Util.read_file(pid_path) or ""):match("%d+"))
+        if pid then
+            local handle = io.open(cmd_path, "a")
+            if handle then handle:write("2 stop\n") handle:close() end
+            wait_for(function() return not Util.pid_alive(pid) end, 5)
+            if Util.pid_alive(pid) then os.execute("kill -KILL " .. tostring(pid) .. " 2>/dev/null") end
+        end
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+
+    it("clamps seek/seek_to and floors volume to 10-digit control integers in GstBackend", function()
+        local GstBackend = require("koaudio.backends.gstreamer")
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-clamp-" .. tostring(os.time())
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local b = GstBackend.new{ runtime_dir = dir }
+        b.pid = 1
+        b.item = { url = "/tmp/x.mp3", kind = "file" }
+        b.byte_rate = 16000
+        os.remove(b.command_path)
+        local ok, err = pcall(function()
+            assert_.truthy(b:set_volume(55.7))
+            assert_.truthy(b:seek(1e12))
+            assert_.truthy(b:seek(-1e12))
+            assert_.truthy(b:seek_to(1e12))
+            assert_.truthy(b:seek_to(-5))
+            assert_.equal(
+                "1 volume 55\n2 seek 9999999999\n3 seek -9999999999\n4 seek_to 9999999999\n5 seek_to 0\n",
+                Util.read_file(b.command_path)
+            )
+            assert_.equal(55, b.volume)
+        end)
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
 end)
