@@ -347,11 +347,16 @@ function CurlFetch:download(url, path, opts)
     return size, nil
 end
 
---- The lowercase scheme when `url` is http or https with a host, else nil.
+--- The lowercase scheme when `url` is http or https with a non-empty host and
+-- no control characters or whitespace, else nil.
 local function http_scheme(url)
-    if type(url) ~= "string" then return nil end
-    local scheme = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://[^/%s]")
-    return scheme and scheme:lower() or nil
+    if type(url) ~= "string" or url:find("[%c%s]") then return nil end
+    local scheme, authority = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]+)")
+    if not scheme or not authority:match("^[^/%s?#:@]") then return nil end
+    local hostport = authority:gsub("^.*@", "")
+    local host = hostport:match("^(%[[%x:%.]+%])") or hostport:match("^([^:]+)")
+    if not host or host == "" then return nil end
+    return scheme:lower()
 end
 
 local KoreaderFetch = {}
@@ -408,8 +413,9 @@ function KoreaderFetch:get(url, opts)
         code = tonumber(code)
         response_headers = response_headers or {}
 
-        local location = REDIRECT_CODES[code] and response_headers["location"]
-        if location then
+        local location = REDIRECT_CODES[code] and type(response_headers) == "table"
+            and response_headers["location"]
+        if type(location) == "string" and location:find("%S") then
             if #hops >= MAX_REDIRECTS then
                 socketutil:reset_timeout()
                 return nil, "too many redirects", code
