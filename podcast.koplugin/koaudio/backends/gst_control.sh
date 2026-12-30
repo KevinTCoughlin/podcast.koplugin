@@ -22,16 +22,88 @@
 #                     0 means the caller could not work it out and seeking is off
 set -u
 
+# Prints a canonical base-10 signed integer (optional "-", leading zeros
+# stripped, max 10 digits), or returns 1 for anything else (empty, non-digits,
+# "nan", "inf", etc.). Avoids dash/bash arithmetic crashes under `set -u` and
+# leading-zero octal traps like "08".
+normalize_int() {
+    case "${1:-}" in
+        ''|'-') return 1 ;;
+        -*) _sign="-"; _val="${1#-}" ;;
+        *) _sign=""; _val="$1" ;;
+    esac
+    case "$_val" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    while [ "${#_val}" -gt 1 ]; do
+        case "$_val" in
+            0*) _val="${_val#0}" ;;
+            *) break ;;
+        esac
+    done
+    [ "${#_val}" -le 10 ] || return 1
+    [ "$_val" = "0" ] && _sign=""
+    printf '%s%s\n' "$_sign" "$_val"
+}
+
+# True when $1 is a safe GStreamer sink element optionally followed by
+# space-separated key=value properties (e.g. "fakesink sync=true" or
+# "alsasink device=hw:0,0"), with no shell metacharacters.
+valid_sink() {
+    _s="${1:-}"
+    [ -n "$_s" ] || return 1
+    case "$_s" in
+        *'	'*|*'
+'*|' '*|*' '|*'  '*) return 1 ;;
+    esac
+    (
+        LC_ALL=C
+        _first=1
+        IFS=' '
+        set -f
+        # shellcheck disable=SC2086
+        for _tok in $_s; do
+            if [ "$_first" = 1 ]; then
+                _first=0
+                case "$_tok" in
+                    ''|.*|-*|*[!A-Za-z0-9_.-]*) exit 1 ;;
+                esac
+            else
+                case "$_tok" in
+                    *=*)
+                        _k="${_tok%%=*}"
+                        _v="${_tok#*=}"
+                        case "$_k" in
+                            ''|*[!A-Za-z0-9_-]*) exit 1 ;;
+                        esac
+                        case "$_v" in
+                            ''|*[!A-Za-z0-9_.:,+-]*) exit 1 ;;
+                        esac
+                        ;;
+                    *) exit 1 ;;
+                esac
+            fi
+        done
+        [ "$_first" = 0 ]
+    )
+}
+
 STATUS="${KOAUDIO_STATUS:?}"
 COMMAND="${KOAUDIO_COMMAND:?}"
 LOG="${KOAUDIO_LOG:-/dev/null}"
 URL="${KOAUDIO_URL:?}"
 KIND="${KOAUDIO_KIND:-stream}"
 SINK="${KOAUDIO_SINK:-autoaudiosink}"
-VOLUME="${KOAUDIO_VOLUME:-70}"
+valid_sink "$SINK" || SINK=autoaudiosink
+VOLUME=$(normalize_int "${KOAUDIO_VOLUME:-70}") || VOLUME=70
+if [ "$VOLUME" -lt 0 ]; then VOLUME=0
+elif [ "$VOLUME" -gt 100 ]; then VOLUME=100
+fi
 FETCH="${KOAUDIO_FETCH:-none}"
-START="${KOAUDIO_START:-0}"
-BYTE_RATE="${KOAUDIO_BYTE_RATE:-0}"
+START=$(normalize_int "${KOAUDIO_START:-0}") || START=0
+[ "$START" -lt 0 ] && START=0
+BYTE_RATE=$(normalize_int "${KOAUDIO_BYTE_RATE:-0}") || BYTE_RATE=0
+[ "$BYTE_RATE" -lt 0 ] && BYTE_RATE=0
 
 SEQ=0               # highest command sequence number applied
 GST_PID=""          # the pipeline, or the fetch|pipeline shell
@@ -97,7 +169,7 @@ decode_chain() {
 
 gst_volume() {
     # GStreamer's volume element takes a linear 0.0-1.0 multiplier.
-    awk "BEGIN { printf \"%.3f\", $VOLUME / 100 }" 2>/dev/null || echo 1.0
+    awk -v vol="$VOLUME" 'BEGIN { printf "%.3f", vol / 100 }' 2>/dev/null || echo 1.0
 }
 
 # setsid puts the pipeline in its own process group, which is what makes a
@@ -134,7 +206,9 @@ start_pipeline() {
             # pipe. Byte-accurate only for constant bitrate, which is what the
             # caller's byte rate assumes; mpegaudioparse resynchronises to the
             # next frame header, so a mid-frame landing costs at most one frame.
-            skip=$(( OFFSET * BYTE_RATE / 4096 ))
+            # Divide OFFSET before multiplying so large OFFSET*BYTE_RATE cannot
+            # overflow signed 64-bit (or 32-bit at ~2 GB) shell arithmetic.
+            skip=$(( (OFFSET / 4096) * BYTE_RATE + ((OFFSET % 4096) * BYTE_RATE) / 4096 ))
             spawn "dd if=$url bs=4096 skip=$skip 2>/dev/null | gst-launch-1.0 -q fdsrc fd=0 ! $chain"
         else
             OFFSET=0
@@ -143,7 +217,7 @@ start_pipeline() {
     else
         case "$FETCH" in
             wget) fetcher="wget -q -O - -- $url" ;;
-            curl) fetcher="curl --proto '=http,https' --tlsv1.2 -s -L -- $url" ;;
+            curl) fetcher="curl --proto '=http,https' --proto-redir '=http,https' --tlsv1.2 -s -L -- $url" ;;
             *)
                 ERROR="no HTTP client to feed the pipeline"
                 set_state error
@@ -241,30 +315,6 @@ current_position() {
     fi
 }
 
-# Prints a canonical base-10 signed integer (optional "-", leading zeros
-# stripped, max 10 digits), or returns 1 for anything else (empty, non-digits,
-# "nan", "inf", etc.). Avoids dash/bash arithmetic crashes under `set -u` and
-# leading-zero octal traps like "08".
-normalize_int() {
-    case "${1:-}" in
-        ''|'-') return 1 ;;
-        -*) _sign="-"; _val="${1#-}" ;;
-        *) _sign=""; _val="$1" ;;
-    esac
-    case "$_val" in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    while [ "${#_val}" -gt 1 ]; do
-        case "$_val" in
-            0*) _val="${_val#0}" ;;
-            *) break ;;
-        esac
-    done
-    [ "${#_val}" -le 10 ] || return 1
-    [ "$_val" = "0" ] && _sign=""
-    printf '%s%s\n' "$_sign" "$_val"
-}
-
 restart_at() {
     OFFSET=$(normalize_int "$1") || OFFSET=0
     [ "$OFFSET" -lt 0 ] && OFFSET=0
@@ -276,7 +326,10 @@ restart_at() {
     # seek has not landed yet" from "the seek did nothing".
     set_state buffering
     stop_pipeline
-    start_pipeline
+    if ! start_pipeline; then
+        [ "$STATE" = error ] || set_state error
+        WANT_EXIT=1
+    fi
 }
 
 apply_command() {
@@ -325,7 +378,9 @@ apply_command() {
         seek)
             if [ "$KIND" = file ] && [ "$BYTE_RATE" -gt 0 ]; then
                 delta=$(normalize_int "$arg") || return 0
-                restart_at $(( $(current_position) + delta ))
+                target=$(( $(current_position) + delta ))
+                [ "$target" -gt 9999999999 ] && target=9999999999
+                restart_at "$target"
             fi
             ;;
         seek_to)
@@ -347,6 +402,7 @@ apply_command() {
             write_status
             ;;
         loadfile)
+            [ -n "$arg" ] || return 0
             URL="$arg"
             restart_at 0
             ;;
@@ -362,6 +418,7 @@ read_commands() {
         case "$seq" in
             ''|*[!0-9]*) continue ;;
         esac
+        seq=$(normalize_int "$seq") || continue
         if [ "$seq" -gt "$SEQ" ]; then
             SEQ="$seq"
             apply_command "$verb" "${arg:-}"

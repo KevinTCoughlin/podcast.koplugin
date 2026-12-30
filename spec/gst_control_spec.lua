@@ -468,4 +468,96 @@ describe("gst_control.sh file exit status and paused teardown", function()
         os.execute("rm -rf " .. Util.shell_escape(dir))
         if not ok then error(err, 0) end
     end)
+
+    it("sanitizes startup env vars, rejects unsafe sink, avoids dd skip overflow, and clamps forward seek", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-hard-" .. tostring(os.time())
+        local bin = dir .. "/bin"
+        local status_path = dir .. "/status"
+        local cmd_path = dir .. "/cmd"
+        local log_path = dir .. "/log"
+        local pid_path = dir .. "/pid"
+        local audio_path = dir .. "/episode.mp3"
+        local dd_args_path = dir .. "/dd-args"
+        local gst_args_path = dir .. "/gst-args"
+        local pwned_path = dir .. "/pwned"
+
+        os.execute("mkdir -p " .. Util.shell_escape(bin))
+        write_file(cmd_path, "")
+        write_file(audio_path, string.rep("x", 1024))
+
+        local stub_dd = bin .. "/dd"
+        write_file(stub_dd,
+            "#!/bin/sh\ncase \"$*\" in *skip=*) printf '%s\\n' \"$@\" > " .. Util.shell_escape(dd_args_path) .. " ;; esac\nexec sleep 30\n")
+        local stub_gst = bin .. "/gst-launch-1.0"
+        write_file(stub_gst,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > " .. Util.shell_escape(gst_args_path) .. "\ntrap 'exit 0' TERM\nexec sleep 30\n")
+        os.execute("chmod +x " .. Util.shell_escape(stub_dd) .. " " .. Util.shell_escape(stub_gst))
+
+        local ok, err = pcall(function()
+            local bad_sink = "fakesink; touch " .. pwned_path
+            local bad_vol = "0; system(\"touch " .. pwned_path .. "\")"
+            local spawn = string.format(
+                "PATH=%s:$PATH KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s "
+                .. "KOAUDIO_URL=%s KOAUDIO_KIND=file KOAUDIO_SINK=%s "
+                .. "KOAUDIO_VOLUME=%s KOAUDIO_FETCH=none KOAUDIO_START=9999999999 "
+                .. "KOAUDIO_BYTE_RATE=1000000000 sh %s >/dev/null 2>&1 & echo $! >%s",
+                Util.shell_escape(bin),
+                Util.shell_escape(status_path),
+                Util.shell_escape(cmd_path),
+                Util.shell_escape(log_path),
+                Util.shell_escape(audio_path),
+                Util.shell_escape(bad_sink),
+                Util.shell_escape(bad_vol),
+                Util.shell_escape(SCRIPT),
+                Util.shell_escape(pid_path)
+            )
+            os.execute("sh -c " .. Util.shell_escape(spawn))
+
+            local function read_status()
+                return Util.parse_status(Util.read_file(status_path))
+            end
+
+            local s = wait_for(function()
+                local st = read_status()
+                return st and st.state == "playing" and st
+            end, 5)
+            assert_.truthy(s, "pipeline never reached playing state")
+            assert_.equal("70", s.volume, "invalid KOAUDIO_VOLUME must fall back to 70")
+            assert_.falsy(Util.read_file(pwned_path), "startup env vars must not execute injected commands")
+
+            local gst_args = wait_for(function()
+                local text = Util.read_file(gst_args_path)
+                return text and text ~= "" and text
+            end, 5) or ""
+            assert_.contains(gst_args, "volume=0.700")
+            assert_.contains(gst_args, "autoaudiosink")
+
+            local dd_args = wait_for(function()
+                local text = Util.read_file(dd_args_path)
+                return text and text ~= "" and text
+            end, 5)
+            assert_.contains(dd_args or "", "skip=2441406249755859")
+
+            local handle = assert(io.open(cmd_path, "a"))
+            handle:write("01 seek 100\n")
+            handle:close()
+            local after_seek = wait_for(function()
+                local st = read_status()
+                return st and tonumber(st.seq) == 1 and st.state == "playing" and st
+            end, 5)
+            assert_.truthy(after_seek, "leading-zero seq seek was not applied")
+            assert_.truthy((tonumber(after_seek.elapsed) or -1) >= 9999999999,
+                "overflowing forward seek must clamp to 9999999999, got " .. tostring(after_seek.elapsed))
+        end)
+
+        local pid = tonumber((Util.read_file(pid_path) or ""):match("%d+"))
+        if pid then
+            local handle = io.open(cmd_path, "a")
+            if handle then handle:write("2 stop\n") handle:close() end
+            wait_for(function() return not Util.pid_alive(pid) end, 5)
+            if Util.pid_alive(pid) then os.execute("kill -KILL " .. tostring(pid) .. " 2>/dev/null") end
+        end
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
 end)
