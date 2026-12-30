@@ -739,6 +739,51 @@ describe("Up next across screens", function()
         assert_.equal(1, UpNext.count(library))
     end)
 
+    it("does not restore position or advance when stop() catches an episode at EOF", function()
+        local listening, library, _fm, backend = setup(1)
+        listening.now_playing:close()
+        -- Report elapsed at EOF alongside the terminal error state, matching a
+        -- backend that includes its final position when playback finishes.
+        local base_poll = backend.poll
+        function backend:poll()
+            local status = base_poll(self)
+            if status and status.state == "error" and status.error == "" then
+                status.elapsed = tostring(math.floor(self.position))
+            end
+            return status
+        end
+        backend.position = 39.5
+        listening.player:tick()
+        backend.position = 40
+        listening:stop()
+        UI.advance(5)
+        assert_.truthy(library:is_played(FIRST), "episode should be marked played at EOF")
+        assert_.equal(0, library:position(FIRST), "stop() must not restore position on a finished episode")
+        assert_.nil_(listening._advance, "stop() must not leave an advance scheduled")
+        assert_.len(1, backend.opened)
+        assert_.equal(1, UpNext.count(library))
+    end)
+
+    it("does not restore position when skip_to_next() catches an episode at EOF", function()
+        local listening, library, _fm, backend = setup(1)
+        listening.now_playing:close()
+        local base_poll = backend.poll
+        function backend:poll()
+            local status = base_poll(self)
+            if status and status.state == "error" and status.error == "" then
+                status.elapsed = tostring(math.floor(self.position))
+            end
+            return status
+        end
+        backend.position = 39.5
+        listening.player:tick()
+        backend.position = 40
+        listening:skip_to_next()
+        assert_.truthy(library:is_played(FIRST), "episode should be marked played at EOF")
+        assert_.equal(0, library:position(FIRST), "skip_to_next() must not restore position on a finished episode")
+        listening:stop()
+    end)
+
     it("does not advance on a stream that drops before the end", function()
         local listening, library, _fm, backend = setup(1, { lengths = { [FIRST.url] = 400 } })
         listening.now_playing:close()
