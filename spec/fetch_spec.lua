@@ -526,6 +526,10 @@ describe("Fetch (luasocket) protocol restriction", function()
             "http://@x.org/feed",
             "http://user@/feed",
             "http://user:pass@:8080/feed",
+            "http://[]/feed",
+            "https://user@[]/feed",
+            "https://[not-ipv6]/feed",
+            "https://[/feed",
             "https://x.org/feed\r\nX-Injected: 1",
             "https://x.org/my feed",
         }) do
@@ -544,6 +548,10 @@ describe("Fetch (luasocket) protocol restriction", function()
             "ftp://evil.org/feed",
             "http://?token=1",
             "http://user@/feed",
+            "http://[]/feed",
+            "https://user@[]/feed",
+            "https://[not-ipv6]/feed",
+            "https://[/feed",
             "https://evil.org/\r\nX-Injected: 1",
         }) do
             with_split_sockets({
@@ -607,15 +615,23 @@ describe("Fetch (luasocket) protocol restriction", function()
     end)
 
     it("refuses non-http(s) URLs in download without creating the file or calling a client", function()
-        local path = os.tmpname() .. "-proto.mp3"
-        os.remove(path)
-        with_split_sockets({}, function(fetch, calls)
-            local size, err = fetch:download("file:///etc/passwd", path)
-            assert_.equal(0, size)
-            assert_.equal("unsupported protocol", err)
-            assert_.len(0, calls)
-            assert_.nil_(io.open(path, "rb"))
-        end)
+        for _, bad in ipairs({
+            "file:///etc/passwd",
+            "http://[]/ep.mp3",
+            "https://user@[]/ep.mp3",
+            "https://[not-ipv6]/ep.mp3",
+            "https://[/ep.mp3",
+        }) do
+            local path = os.tmpname() .. "-proto.mp3"
+            os.remove(path)
+            with_split_sockets({}, function(fetch, calls)
+                local size, err = fetch:download(bad, path)
+                assert_.equal(0, size, bad)
+                assert_.equal("unsupported protocol", err, bad)
+                assert_.len(0, calls, bad)
+                assert_.nil_(io.open(path, "rb"), bad)
+            end)
+        end
     end)
 
     it("routes uppercase HTTPS download URLs through ssl.https", function()

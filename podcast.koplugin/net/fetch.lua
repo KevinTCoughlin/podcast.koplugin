@@ -381,7 +381,7 @@ local function http_scheme(url)
     local scheme, authority = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]+)")
     if not scheme or not authority:match("^[^/%s?#:@]") then return nil end
     local hostport = authority:gsub("^.*@", "")
-    local host = hostport:match("^(%[[%x:%.]+%])") or hostport:match("^([^:]+)")
+    local host = hostport:match("^(%[[%x:%.]+%])") or (hostport:sub(1, 1) ~= "[" and hostport:match("^([^:]+)"))
     if not host or host == "" then return nil end
     return scheme:lower()
 end
