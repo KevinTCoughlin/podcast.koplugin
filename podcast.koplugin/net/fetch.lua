@@ -377,7 +377,7 @@ function KoreaderFetch:get(url, opts)
         local client = scheme == "https" and require("ssl.https") or require("socket.http")
         local sink = {}
         local table_sink, received, too_large = ltn12.sink.table(sink), 0, false
-        local ok, code, response_headers = client.request{
+        local called_ok, ok, code, response_headers = pcall(client.request, {
             url = current,
             method = "GET",
             headers = headers,
@@ -392,10 +392,14 @@ function KoreaderFetch:get(url, opts)
                 return table_sink(chunk, err)
             end,
             redirect = false,
-        }
+        })
         if too_large then
             socketutil:reset_timeout()
             return nil, "feed too large"
+        end
+        if not called_ok then
+            socketutil:reset_timeout()
+            return nil, tostring(ok or "request failed")
         end
         if not ok then
             socketutil:reset_timeout()
@@ -486,7 +490,7 @@ function KoreaderFetch:download(url, path, opts)
     local redirect
     if extra then redirect = false end
     socketutil:set_timeout(opts.timeout or DEFAULT_TIMEOUT, opts.timeout or DEFAULT_TIMEOUT)
-    local ok, code, response_headers = client.request{
+    local called_ok, ok, code, response_headers = pcall(client.request, {
         url = url,
         method = "GET",
         headers = headers,
@@ -494,7 +498,7 @@ function KoreaderFetch:download(url, path, opts)
         -- luasocket resends every header to a redirect's target, a sign-in
         -- included; with one, a redirect is an error instead.
         redirect = redirect,
-    }
+    })
     socketutil:reset_timeout()
     -- An error part way leaves the sink unclosed.
     if io.type(handle) == "file" then
@@ -505,6 +509,9 @@ function KoreaderFetch:download(url, path, opts)
     if too_large then
         os.remove(path)
         return 0, "file too large"
+    end
+    if not called_ok then
+        return file_size(path), tostring(ok or "request failed")
     end
     if write_error then
         -- What did reach the disk is the start of the file, and is kept to

@@ -546,4 +546,43 @@ describe("Fetch (luasocket) protocol restriction", function()
         end)
         os.remove(path)
     end)
+
+    it("resets socketutil timeout and closes download handle when client.request raises", function()
+        local resets, sets = 0, 0
+        local saved = {}
+        local fakes = {
+            ["socketutil"] = {
+                set_timeout = function() sets = sets + 1 end,
+                reset_timeout = function() resets = resets + 1 end,
+            },
+            ["ltn12"] = { sink = { table = function(t)
+                return function(chunk) if chunk then t[#t + 1] = chunk end return 1 end
+            end } },
+            ["socket.http"] = { request = function() error("socket exploded") end },
+            ["ssl.https"] = { request = function() error("tls exploded") end },
+        }
+        for name, fake in pairs(fakes) do
+            saved[name] = package.loaded[name]
+            package.loaded[name] = fake
+        end
+        local path = os.tmpname() .. "-raise.mp3"
+        os.remove(path)
+        local ok, err = pcall(function()
+            local fetch = Fetch.new("koreader", { user_agent = "spec" })
+            local body, get_err = fetch:get("https://x.org/feed")
+            assert_.nil_(body)
+            assert_.contains(get_err, "tls exploded")
+            assert_.equal(1, sets)
+            assert_.equal(1, resets, "get leaked socketutil timeout")
+
+            local size, dl_err = fetch:download("http://x.org/ep.mp3", path)
+            assert_.equal(0, size)
+            assert_.contains(dl_err, "socket exploded")
+            assert_.equal(2, sets)
+            assert_.equal(2, resets, "download leaked socketutil timeout")
+        end)
+        for name in pairs(fakes) do package.loaded[name] = saved[name] end
+        os.remove(path)
+        if not ok then error(err, 0) end
+    end)
 end)
