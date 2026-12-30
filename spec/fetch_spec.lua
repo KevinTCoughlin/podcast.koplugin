@@ -482,18 +482,37 @@ describe("Fetch (luasocket) protocol restriction", function()
     end
 
     it("refuses non-http(s) URLs in get without calling a client", function()
-        for _, bad in ipairs({ "file:///etc/passwd", "ftp://x.org/feed", "javascript:alert(1)", "http:///empty" }) do
+        for _, bad in ipairs({
+            "file:///etc/passwd",
+            "ftp://x.org/feed",
+            "javascript:alert(1)",
+            "http:///empty",
+            "http://?token=1",
+            "http://#frag",
+            "http://:8080/feed",
+            "http://@x.org/feed",
+            "http://user@/feed",
+            "http://user:pass@:8080/feed",
+            "https://x.org/feed\r\nX-Injected: 1",
+            "https://x.org/my feed",
+        }) do
             with_split_sockets({}, function(fetch, calls)
                 local body, err = fetch:get(bad)
                 assert_.nil_(body)
-                assert_.equal("unsupported protocol", err)
+                assert_.equal("unsupported protocol", err, "unexpected err for " .. bad)
                 assert_.len(0, calls, "client called for " .. bad)
             end)
         end
     end)
 
     it("refuses redirects to non-http(s) schemes in get", function()
-        for _, target in ipairs({ "file:///etc/passwd", "ftp://evil.org/feed" }) do
+        for _, target in ipairs({
+            "file:///etc/passwd",
+            "ftp://evil.org/feed",
+            "http://?token=1",
+            "http://user@/feed",
+            "https://evil.org/\r\nX-Injected: 1",
+        }) do
             with_split_sockets({
                 ["https://x.org/feed"] = { code = 302, headers = { location = target } },
             }, function(fetch, calls)
@@ -503,6 +522,40 @@ describe("Fetch (luasocket) protocol restriction", function()
                 assert_.equal(302, code)
                 assert_.len(1, calls, "followed redirect to " .. target)
             end)
+        end
+    end)
+
+    it("does not crash or loop on non-string or empty Location headers in get", function()
+        for _, bad_location in ipairs({ "", "   ", 123, { "https://evil.org/feed" } }) do
+            local resets, calls = 0, 0
+            local saved = {}
+            local fakes = {
+                ["socketutil"] = {
+                    set_timeout = function() end,
+                    reset_timeout = function() resets = resets + 1 end,
+                },
+                ["ltn12"] = { sink = { table = function(t)
+                    return function(chunk) if chunk then t[#t + 1] = chunk end return 1 end
+                end } },
+                ["socket.http"] = { request = function() return nil, "unexpected http" end },
+                ["ssl.https"] = { request = function()
+                    calls = calls + 1
+                    return 1, 302, { location = bad_location }
+                end },
+            }
+            for name, fake in pairs(fakes) do
+                saved[name] = package.loaded[name]
+                package.loaded[name] = fake
+            end
+            local fetch = Fetch.new("koreader", { user_agent = "spec" })
+            local ok, body, err, code = pcall(fetch.get, fetch, "https://x.org/feed")
+            for name in pairs(fakes) do package.loaded[name] = saved[name] end
+            assert_.truthy(ok, "get() should not raise for location type " .. type(bad_location))
+            assert_.nil_(body)
+            assert_.equal("HTTP 302", err)
+            assert_.equal(302, code)
+            assert_.equal(1, calls)
+            assert_.equal(1, resets)
         end
     end)
 
