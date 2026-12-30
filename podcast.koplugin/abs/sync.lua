@@ -114,7 +114,12 @@ function Sync:soon()
     if self._soon or not self.scheduler then return end
     local wait = Sync.DEBOUNCE
     if self.last_flush then
-        wait = math.max(wait, Sync.MIN_INTERVAL - (self.clock() - self.last_flush))
+        local elapsed = self.clock() - self.last_flush
+        if elapsed >= 0 then
+            wait = math.max(wait, Sync.MIN_INTERVAL - elapsed)
+        else
+            self.last_flush = nil
+        end
     end
     self._soon = function()
         self._soon = nil

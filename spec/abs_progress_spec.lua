@@ -408,6 +408,24 @@ describe("Sync: sending the queue", function()
         assert_.equal(150, env.server.progress["ep-1"].currentTime)
     end)
 
+    it("does not delay scheduled flushes when the clock rolls back", function()
+        local env = setup()
+        local ep = episode("ep-1")
+        env.library:set_position(ep, 100)
+        env.sync:flush("pause")
+        assert_.equal(0, env.sync:pending_count())
+
+        -- Simulate an NTP/clock rollback after the last flush.
+        env.clock.now = NOW - 3600
+        env.library:set_position(ep, 150)
+        assert_.len(1, env.scheduled)
+        assert_.equal(env.clock.now + Sync.DEBOUNCE, env.scheduled[1].at,
+            "clock rollback stretched the debounce window")
+        env.advance(Sync.DEBOUNCE)
+        assert_.equal(0, env.sync:pending_count(), "rollback prevented periodic flush")
+        assert_.equal(150, env.server.progress["ep-1"].currentTime)
+    end)
+
     it("does nothing signed out, and leaves the queue", function()
         local env = setup()
         env.library:set_position(episode("ep-1"), 100)
