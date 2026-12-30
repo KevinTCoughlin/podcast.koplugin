@@ -602,4 +602,31 @@ describe("Fetch (luasocket) protocol restriction", function()
         assert_.contains(err, "tls explode")
         assert_.equal(1, resets)
     end)
+
+    it("refuses hostless and control-character HTTP(S) URLs in get and download", function()
+        local bad_urls = {
+            "https://?query",
+            "https://#frag",
+            "http://:80/feed",
+            "http://@evil.example/feed",
+            "https://x.org/feed\r\nX-Injected: 1",
+            "https://x.org/has space",
+        }
+        for _, url in ipairs(bad_urls) do
+            with_split_sockets({}, function(fetch, calls)
+                local body, err = fetch:get(url)
+                assert_.nil_(body, "get accepted " .. url)
+                assert_.equal("unsupported protocol", err)
+                assert_.len(0, calls)
+
+                local path = os.tmpname() .. "-bad-url.mp3"
+                os.remove(path)
+                local size, dl_err = fetch:download(url, path)
+                assert_.equal(0, size)
+                assert_.equal("unsupported protocol", dl_err)
+                assert_.len(0, calls)
+                assert_.nil_(io.open(path, "rb"))
+            end)
+        end
+    end)
 end)

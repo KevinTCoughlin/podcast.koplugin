@@ -347,10 +347,12 @@ function CurlFetch:download(url, path, opts)
     return size, nil
 end
 
---- The lowercase scheme when `url` is http or https with a host, else nil.
+--- The lowercase scheme when `url` is http or https with a host and no control
+-- characters or whitespace, else nil.
 local function http_scheme(url)
     if type(url) ~= "string" then return nil end
-    local scheme = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://[^/%s]")
+    if url:find("[%c%s]") then return nil end
+    local scheme = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://[^/%s?#:@]")
     return scheme and scheme:lower() or nil
 end
 
