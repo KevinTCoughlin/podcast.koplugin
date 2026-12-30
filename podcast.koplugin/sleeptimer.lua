@@ -99,13 +99,29 @@ function SleepTimer.new(opts)
         -- episode does not start silent.
         fade_base = nil,
         last_set = nil,
+        last_now = nil,
     }, SleepTimer)
+end
+
+--- Current clock time, banking elapsed running time and rebasing
+-- `counting_since` when the wall clock jumped backward so remaining time
+-- never inflates past what was left.
+function SleepTimer:_now()
+    local now = self.clock()
+    if self.counting_since and self.last_now and now < self.last_now then
+        local ran = math.max(0, self.last_now - self.counting_since)
+        self.counted = self.counted + ran
+        if self.left then self.left = math.max(0, self.left - ran) end
+        self.counting_since = now
+    end
+    self.last_now = now
+    return now
 end
 
 --- Wall seconds counted since the timer started: playing or loading, never
 -- paused.
 function SleepTimer:_counted()
-    local running = self.counting_since and math.max(0, self.clock() - self.counting_since) or 0
+    local running = self.counting_since and math.max(0, self:_now() - self.counting_since) or 0
     return self.counted + running
 end
 
@@ -114,7 +130,7 @@ end
 -- the same state twice is a no-op.
 function SleepTimer:observe(state)
     if not self.mode then return end
-    local now = self.clock()
+    local now = self:_now()
     if state == "paused" then
         if self.counting_since then
             local ran = math.max(0, now - self.counting_since)
@@ -133,6 +149,7 @@ function SleepTimer:_reset()
     self.counting_since, self.counted = nil, 0
     self.last_position, self.last_counted = nil, nil
     self.fade_length = 0
+    self.last_now = nil
 end
 
 --- Common to every start: put back a fade in progress, begin counting
@@ -141,7 +158,9 @@ function SleepTimer:_begin(mode, player)
     self:_restore(player)
     self:_reset()
     self.mode = mode
-    if not (player and player.state == "paused") then self.counting_since = self.clock() end
+    local now = self.clock()
+    self.last_now = now
+    if not (player and player.state == "paused") then self.counting_since = now end
     self.last_position = position(player)
     self.last_counted = 0
 end
@@ -212,7 +231,7 @@ end
 function SleepTimer:remaining(player)
     if not self.mode then return nil end
     if self.mode == "minutes" then
-        local running = self.counting_since and math.max(0, self.clock() - self.counting_since) or 0
+        local running = self.counting_since and math.max(0, self:_now() - self.counting_since) or 0
         return math.max(0, self.left - running)
     end
     local at = position(player) or self.last_position or 0
