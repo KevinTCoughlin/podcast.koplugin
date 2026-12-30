@@ -448,6 +448,39 @@ describe("Fetch (curl) option terminator and protocol restriction", function()
         os.remove(path)
         if not ok then error(err, 0) end
     end)
+
+    it("rejects unsafe or invalid timeout and max_bytes without invoking curl", function()
+        local real_popen = io.popen
+        local real_execute = os.execute
+        local calls = 0
+        io.popen = function() calls = calls + 1 return nil end
+        os.execute = function() calls = calls + 1 return 1 end
+        local path = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-curl-badopts-" .. tostring(os.time())
+        local ok, err = pcall(function()
+            local fetch = Fetch.new("curl", { user_agent = "spec" })
+            for _, bad_timeout in ipairs({ "10; echo pwned", "inf", "nan", -1, 0 / 0, math.huge, {} }) do
+                local body, get_err = fetch:get("https://x.org/feed", { timeout = bad_timeout })
+                assert_.nil_(body)
+                assert_.equal("invalid timeout", get_err, "get timeout " .. tostring(bad_timeout))
+                local size, dl_err = fetch:download("https://x.org/ep.mp3", path, { timeout = bad_timeout })
+                assert_.equal(0, size)
+                assert_.equal("invalid timeout", dl_err, "download timeout " .. tostring(bad_timeout))
+            end
+            local body, get_err = fetch:get("https://x.org/feed", { timeout = 0 })
+            assert_.nil_(body)
+            assert_.equal("invalid timeout", get_err, "get timeout 0")
+            for _, bad_max in ipairs({ "10; echo pwned", "inf", "nan", 0, -5, 0 / 0, math.huge, {} }) do
+                local size, dl_err = fetch:download("https://x.org/ep.mp3", path, { max_bytes = bad_max })
+                assert_.equal(0, size)
+                assert_.equal("invalid max_bytes", dl_err, "download max_bytes " .. tostring(bad_max))
+            end
+            assert_.equal(0, calls, "curl must not be spawned for invalid timeout or max_bytes")
+        end)
+        io.popen = real_popen
+        os.execute = real_execute
+        os.remove(path)
+        if not ok then error(err, 0) end
+    end)
 end)
 
 describe("Fetch (luasocket) protocol restriction", function()
