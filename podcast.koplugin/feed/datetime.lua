@@ -101,6 +101,8 @@ function DateTime.parse_rfc822(text)
     local short_year = #year == 2
     year = tonumber(year)
     if short_year then year = year + (year < 50 and 2000 or 1900) end
+    -- An RFC 2822 comment after the zone is not part of the offset.
+    zone = zone:match("^([^%(]+)%b()%s*$") or zone
     return to_epoch(year, month, tonumber(day),
         tonumber(hour) or 0, tonumber(minute) or 0, tonumber(second) or 0,
         parse_offset(zone))
