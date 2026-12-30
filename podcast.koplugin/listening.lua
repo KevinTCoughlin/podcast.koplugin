@@ -395,7 +395,7 @@ function Listening:skip_to_next()
     local open = now_playing_open(self)
     if self.player and self.player.state ~= "stopped" then
         pcall(self.player.tick, self.player)
-        self:save_position()
+        if self:is_active() then self:save_position() end
     end
     return self:advance(not open)
 end
@@ -606,8 +606,14 @@ function Listening:stop()
         -- The latest position, not the one from the last tick, which can be
         -- seconds old.
         pcall(self.player.tick, self.player)
-        self:save_position()
+        -- If tick() just observed the episode end, _on_state() already marked
+        -- it played and may have scheduled the next episode in up next.
+        if self:is_active() then self:save_position() end
         self.player:stop()
+    end
+    if self._advance then
+        UIManager:unschedule(self._advance)
+        self._advance = nil
     end
     self.sleep:cancel(self.player)
 end
