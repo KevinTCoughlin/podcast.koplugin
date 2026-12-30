@@ -468,4 +468,102 @@ describe("gst_control.sh file exit status and paused teardown", function()
         os.execute("rm -rf " .. Util.shell_escape(dir))
         if not ok then error(err, 0) end
     end)
+
+    it("sanitizes KOAUDIO_VOLUME, KOAUDIO_SINK and numeric env vars at startup", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-env-" .. tostring(os.time())
+        local bin = dir .. "/bin"
+        local status_path = dir .. "/status"
+        local cmd_path = dir .. "/cmd"
+        local log_path = dir .. "/log"
+        local audio_path = dir .. "/episode.mp3"
+        local calls_path = dir .. "/gst-calls"
+        local pwn_vol = dir .. "/pwn-vol"
+        local pwn_sink = dir .. "/pwn-sink"
+
+        os.execute("mkdir -p " .. Util.shell_escape(bin))
+        write_file(cmd_path, "")
+        write_file(audio_path, "")
+
+        local stub_gst = bin .. "/gst-launch-1.0"
+        write_file(stub_gst, "#!/bin/sh\necho \"$*\" >> " .. Util.shell_escape(calls_path) .. "\nexit 0\n")
+        os.execute("chmod +x " .. Util.shell_escape(stub_gst))
+
+        local ok, err = pcall(function()
+            local cmd = string.format(
+                "PATH=%s:$PATH KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s "
+                .. "KOAUDIO_URL=%s KOAUDIO_KIND=file KOAUDIO_SINK=%s "
+                .. "KOAUDIO_VOLUME=%s KOAUDIO_FETCH=none KOAUDIO_START=08 "
+                .. "KOAUDIO_BYTE_RATE=abc sh %s >/dev/null 2>&1",
+                Util.shell_escape(bin),
+                Util.shell_escape(status_path),
+                Util.shell_escape(cmd_path),
+                Util.shell_escape(log_path),
+                Util.shell_escape(audio_path),
+                Util.shell_escape("fakesink; touch " .. pwn_sink),
+                Util.shell_escape('1+system("touch ' .. pwn_vol .. '")'),
+                Util.shell_escape(SCRIPT)
+            )
+            os.execute(cmd)
+
+            assert_.nil_(io.open(pwn_vol, "r"), "KOAUDIO_VOLUME executed awk code")
+            assert_.nil_(io.open(pwn_sink, "r"), "KOAUDIO_SINK executed shell code")
+            local status = Util.parse_status(Util.read_file(status_path))
+            assert_.truthy(status, "status file missing")
+            assert_.equal("70", status.volume)
+            local invoked = Util.read_file(calls_path) or ""
+            assert_.contains(invoked, "volume=0.700")
+            assert_.contains(invoked, "! autoaudiosink")
+        end)
+
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
+
+    it("stops processing queued commands after stop and restricts curl redirects", function()
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-gst-batch-" .. tostring(os.time())
+        local bin = dir .. "/bin"
+        local status_path = dir .. "/status"
+        local cmd_path = dir .. "/cmd"
+        local log_path = dir .. "/log"
+        local first_path = dir .. "/first.mp3"
+        local second_path = dir .. "/second.mp3"
+        local calls_path = dir .. "/gst-calls"
+
+        os.execute("mkdir -p " .. Util.shell_escape(bin))
+        write_file(first_path, "")
+        write_file(second_path, "")
+        write_file(cmd_path, "1 stop\n2 volume 12\n3 loadfile " .. second_path .. "\n")
+
+        local stub_gst = bin .. "/gst-launch-1.0"
+        write_file(stub_gst, "#!/bin/sh\necho \"$*\" >> " .. Util.shell_escape(calls_path) .. "\nsleep 2\n")
+        os.execute("chmod +x " .. Util.shell_escape(stub_gst))
+
+        local ok, err = pcall(function()
+            local cmd = string.format(
+                "PATH=%s:$PATH KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s "
+                .. "KOAUDIO_URL=%s KOAUDIO_KIND=file KOAUDIO_SINK=fakesink "
+                .. "KOAUDIO_VOLUME=70 KOAUDIO_FETCH=none sh %s >/dev/null 2>&1",
+                Util.shell_escape(bin),
+                Util.shell_escape(status_path),
+                Util.shell_escape(cmd_path),
+                Util.shell_escape(log_path),
+                Util.shell_escape(first_path),
+                Util.shell_escape(SCRIPT)
+            )
+            os.execute(cmd)
+
+            local status = Util.parse_status(Util.read_file(status_path)) or {}
+            local invoked = Util.read_file(calls_path) or ""
+            assert_.equal("stopped", status.state)
+            assert_.equal("1", status.seq)
+            assert_.equal("70", status.volume)
+            assert_.falsy(invoked:find("second.mp3", 1, true), "loadfile ran after stop: " .. invoked)
+
+            local script_text = Util.read_file(SCRIPT) or ""
+            assert_.contains(script_text, "--proto-redir '=http,https'")
+        end)
+
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
 end)
