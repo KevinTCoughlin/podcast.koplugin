@@ -739,8 +739,15 @@ end
 -- This and `set_played` call `self.on_progress(episode)` when it is set: the
 -- hook that queues the place for Audiobookshelf (abs/sync.lua).
 function Library:set_position(episode, seconds)
+    local value = 0
+    if seconds ~= nil then
+        value = tonumber(seconds)
+        if not value or value ~= value or value == math.huge or value == -math.huge then
+            return
+        end
+    end
     local state = self:episode(episode)
-    state.position = math.max(0, math.floor(tonumber(seconds) or 0))
+    state.position = math.max(0, math.floor(value))
     -- Within a minute of the end counts as finished; chasing the exact last
     -- second means an episode never leaves the "in progress" list.
     if episode.duration and episode.duration > 0

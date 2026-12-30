@@ -152,6 +152,21 @@ describe("Library episode state", function()
         assert_.equal(0, library:position(episode()))
     end)
 
+    it("ignores non-finite and unparseable positions without overwriting saved state or marking played", function()
+        local library = fresh_library()
+        local ep = episode{ duration = 600 }
+        local notified = 0
+        library.on_progress = function() notified = notified + 1 end
+        library:set_position(ep, 120)
+        assert_.equal(1, notified)
+        for _, bad in ipairs({ 0 / 0, math.huge, -math.huge, "nan", "inf", "abc" }) do
+            library:set_position(ep, bad)
+            assert_.equal(120, library:position(ep), tostring(bad))
+            assert_.falsy(library:is_played(ep), tostring(bad))
+        end
+        assert_.equal(1, notified)
+    end)
+
     it("reports a download only while the file is actually there", function()
         local library, dir = fresh_library()
         local path = dir .. "/episodes/ep.mp3"
