@@ -1044,4 +1044,48 @@ describe("A player that hangs without an error", function()
         paused_listening:stop()
         assert_.truthy(player)
     end)
+
+    it("does not restore a resume position when stop() ticks a finished episode", function()
+        local ended = false
+        local listening, player, library, episode = hanging(function(backend)
+            if not backend.running then return { state = "stopped" } end
+            if ended then
+                return { state = "error", error = "", elapsed = "1795", duration = "1800" }
+            end
+            return { state = "playing", elapsed = "1795", duration = "1800" }
+        end)
+        player:tick()
+        assert_.equal("playing", player.state)
+        ended = true
+        listening:stop()
+        assert_.truthy(library:is_played(episode), "finished episode should be marked played")
+        assert_.equal(0, library:position(episode), "stop() must not overwrite cleared position")
+    end)
+
+    it("does not restore a resume position when skip_to_next() ticks a finished episode", function()
+        local ended = false
+        local listening, player, library, episode = hanging(function(backend)
+            if not backend.running then return { state = "stopped" } end
+            if ended then
+                return { state = "error", error = "", elapsed = "1795", duration = "1800" }
+            end
+            return { state = "playing", elapsed = "1795", duration = "1800" }
+        end)
+        local UpNext = require("upnext")
+        local next_path = TEMP_ROOT .. "/next-ep.mp3"
+        local handle = assert(io.open(next_path, "wb"))
+        handle:write("audio")
+        handle:close()
+        local next_ep = { guid = "g-next", feed_url = EPISODE.feed_url, title = "Next",
+            url = "https://cdn.example.com/next.mp3", duration = 600 }
+        library:mark_downloaded(next_ep, next_path, 5)
+        UpNext.add(library, next_ep)
+        player:tick()
+        assert_.equal("playing", player.state)
+        ended = true
+        listening:skip_to_next()
+        assert_.truthy(library:is_played(episode), "finished episode should be marked played")
+        assert_.equal(0, library:position(episode), "skip_to_next() must not overwrite cleared position")
+        listening:stop()
+    end)
 end)
