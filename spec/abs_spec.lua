@@ -172,7 +172,9 @@ describe("Account: server addresses", function()
 
     it("refuses what is not a server address", function()
         for _, text in ipairs({ "", "   ", "ftp://x.example", "https://user:pw@x.example", "https://x.example/?a=1",
-            "https://x.example:99999", "https://x .example", "https://", "javascript:alert(1)" }) do
+            "https://x.example:99999", "https://x .example", "https://", "javascript:alert(1)",
+            "https://[]", "https://[not-ipv6]", "https://[/api", "https://[:]", "https://[::1]evil",
+            "https://a]b.example", "https://a[b.example" }) do
             assert_.nil_((Account.normalize_server(text)), text)
         end
     end)

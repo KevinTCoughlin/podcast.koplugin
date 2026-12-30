@@ -122,9 +122,14 @@ function Account.normalize_server(text)
     if not authority or authority == "" or authority:find("@", 1, true) then return nil, "invalid" end
     -- A path of URL path characters only (no quotes, brackets or spaces).
     if not path:match("^[%w%-%._~!$&()*+,;=:@/%%]*$") then return nil, "invalid" end
-    local host, port = authority:match("^(%[[%x:%.]+%])(.*)$")
-    if not host then host, port = authority:match("^([^:]+)(.*)$") end
-    if not host or not host:match("^[%w%-%.%[%]:]+$") then return nil, "invalid" end
+    local host, port
+    if authority:sub(1, 1) == "[" then
+        host, port = authority:match("^(%[[%x:%.]+%])(.*)$")
+        if not host or (not host:find("%x") and host ~= "[::]") then return nil, "invalid" end
+    else
+        host, port = authority:match("^([^:]+)(.*)$")
+        if not host or not host:match("^[%w%-%.]+$") then return nil, "invalid" end
+    end
     if port ~= "" then
         local number = port:match("^:(%d+)$")
         if not number or tonumber(number) < 1 or tonumber(number) > 65535 then return nil, "invalid" end
