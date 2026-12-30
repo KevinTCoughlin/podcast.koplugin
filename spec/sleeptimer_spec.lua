@@ -100,6 +100,27 @@ describe("Sleep timer: minutes", function()
         assert_.falsy(sim.timer:is_active())
         assert_.nil_(sim.timer:remaining(sim.player))
     end)
+
+    it("rebases running timer and preserves fade when the wall clock rolls back", function()
+        local sim = setup{}
+        assert_.truthy(sim.timer:start_minutes(1, sim.player))
+        assert_.falsy(sim.run(30))
+        local faded = sim.player.volume
+        assert_.truthy(faded < 60, "expected fade to have lowered volume")
+        assert_.equal(30, sim.timer:remaining(sim.player))
+
+        sim.clock.now = sim.clock.now - 3600
+        assert_.equal(30, sim.timer:remaining(sim.player))
+        assert_.equal(1, sim.timer:remaining_minutes(sim.player))
+        assert_.equal(1, sim.timer:next_wake(sim.player))
+        assert_.equal(faded, sim.player.volume)
+
+        assert_.falsy(sim.run(29))
+        assert_.truthy(sim.player.volume < faded, "expected fade to continue after rollback")
+        assert_.truthy(sim.run(1))
+        sim.timer:cancel(sim.player)
+        assert_.equal(60, sim.player.volume)
+    end)
 end)
 
 describe("Sleep timer: end of chapter and episode", function()
