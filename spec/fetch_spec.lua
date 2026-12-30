@@ -546,4 +546,60 @@ describe("Fetch (luasocket) protocol restriction", function()
         end)
         os.remove(path)
     end)
+
+    it("resets socketutil timeout when client.request raises in get", function()
+        local resets = 0
+        local saved = {}
+        local fakes = {
+            ["socketutil"] = {
+                set_timeout = function() end,
+                reset_timeout = function() resets = resets + 1 end,
+            },
+            ["ltn12"] = { sink = { table = function(t)
+                return function(chunk) if chunk then t[#t + 1] = chunk end return 1 end
+            end } },
+            ["socket.http"] = { request = function() error("boom") end },
+            ["ssl.https"] = { request = function() error("boom") end },
+        }
+        for name, fake in pairs(fakes) do
+            saved[name] = package.loaded[name]
+            package.loaded[name] = fake
+        end
+        local fetch = Fetch.new("koreader", { user_agent = "spec" })
+        local ok, body, err = pcall(fetch.get, fetch, "https://x.org/feed")
+        for name in pairs(fakes) do package.loaded[name] = saved[name] end
+        assert_.truthy(ok, "get() should return error instead of raising")
+        assert_.nil_(body)
+        assert_.contains(err, "boom")
+        assert_.equal(1, resets)
+    end)
+
+    it("resets socketutil timeout and closes handle when client.request raises in download", function()
+        local base = os.tmpname()
+        os.remove(base)
+        local path = base .. "-raise.mp3"
+        os.remove(path)
+        local resets = 0
+        local saved = {}
+        local fakes = {
+            ["socketutil"] = {
+                set_timeout = function() end,
+                reset_timeout = function() resets = resets + 1 end,
+            },
+            ["socket.http"] = { request = function() error("tls explode") end },
+            ["ssl.https"] = { request = function() error("tls explode") end },
+        }
+        for name, fake in pairs(fakes) do
+            saved[name] = package.loaded[name]
+            package.loaded[name] = fake
+        end
+        local fetch = Fetch.new("koreader", { user_agent = "spec" })
+        local ok, size, err = pcall(fetch.download, fetch, "https://x.org/ep.mp3", path)
+        for name in pairs(fakes) do package.loaded[name] = saved[name] end
+        os.remove(path)
+        assert_.truthy(ok, "download() should return error instead of raising")
+        assert_.equal(0, size)
+        assert_.contains(err, "tls explode")
+        assert_.equal(1, resets)
+    end)
 end)
