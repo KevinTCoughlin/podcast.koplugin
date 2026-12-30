@@ -217,10 +217,17 @@ end
 
 function GstBackend:send(verb, arg)
     if not self.pid then return false, "no player running" end
-    self.seq = self.seq + 1
+    if type(verb) ~= "string" or not verb:match("^[%w_]+$") then
+        return false, "invalid command"
+    end
+    local arg_str = arg ~= nil and tostring(arg) or ""
+    if arg_str:find("%c") then
+        return false, "invalid command argument"
+    end
     local f = io.open(self.command_path, "a")
     if not f then return false, "cannot write command file" end
-    f:write(self.seq, " ", verb, " ", tostring(arg or ""), "\n")
+    self.seq = self.seq + 1
+    f:write(self.seq, " ", verb, " ", arg_str, "\n")
     f:close()
     return true
 end
