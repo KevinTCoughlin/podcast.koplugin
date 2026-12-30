@@ -189,14 +189,37 @@ Fetch.truncate = truncate
 local CurlFetch = {}
 CurlFetch.__index = CurlFetch
 
+local function parse_timeout(value, default, allow_zero)
+    if value == nil then return default end
+    if type(value) ~= "number" and type(value) ~= "string" then return nil end
+    local n = tonumber(value)
+    if not n or n ~= n or n == math.huge or n == -math.huge then return nil end
+    if allow_zero then
+        if n < 0 then return nil end
+    elseif n <= 0 then
+        return nil
+    end
+    return n
+end
+
+local function parse_max_bytes(value)
+    if value == nil then return nil, true end
+    if type(value) ~= "number" and type(value) ~= "string" then return nil, false end
+    local n = tonumber(value)
+    if not n or n ~= n or n <= 0 or n == math.huge then return nil, false end
+    return math.floor(n), true
+end
+
 function CurlFetch:get(url, opts)
     opts = opts or {}
+    local timeout = parse_timeout(opts.timeout, DEFAULT_TIMEOUT, false)
+    if not timeout then return nil, "invalid timeout" end
     local temp = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-" .. tostring(math.random(1e9))
     local body_path, header_path = temp, temp .. ".headers"
     local parts = {
         "curl", "-sS", "-L", "--max-redirs", tostring(MAX_REDIRECTS),
         "--proto", "'=http,https'", "--proto-redir", "'=http,https'",
-        "--max-time", tostring(opts.timeout or DEFAULT_TIMEOUT),
+        "--max-time", tostring(timeout),
         "-A", shell_escape(self.user_agent),
         "-o", shell_escape(body_path),
         -- Every response's headers, redirects included: the hop codes are
@@ -276,6 +299,10 @@ function CurlFetch:download(url, path, opts)
     opts = opts or {}
     local headers = extra_headers(opts.headers)
     if headers == false then return file_size(path), "unsafe request header" end
+    local timeout = parse_timeout(opts.timeout, 0, true)
+    if not timeout then return file_size(path), "invalid timeout" end
+    local max_bytes, max_ok = parse_max_bytes(opts.max_bytes)
+    if not max_ok then return file_size(path), "invalid max_bytes" end
     local already = file_size(path)
 
     local parts = {
@@ -283,7 +310,7 @@ function CurlFetch:download(url, path, opts)
         -- episode and reported as a successful download.
         "curl", "-sS", "--fail",
         "--proto", "'=http,https'", "--proto-redir", "'=http,https'",
-        "--max-time", tostring(opts.timeout or 0),   -- 0 = no overall limit
+        "--max-time", tostring(timeout),   -- 0 = no overall limit
         "--connect-timeout", "20",
         -- Give up on a connection that has stalled below 1 KiB/s for 30 s
         -- rather than holding the Wi-Fi radio on indefinitely.
@@ -297,9 +324,9 @@ function CurlFetch:download(url, path, opts)
         parts[#parts + 1] = "-C"
         parts[#parts + 1] = "-"
     end
-    if opts.max_bytes then
+    if max_bytes then
         parts[#parts + 1] = "--max-filesize"
-        parts[#parts + 1] = tostring(math.floor(opts.max_bytes))
+        parts[#parts + 1] = tostring(max_bytes)
     end
     local header_path
     if headers then
@@ -326,7 +353,7 @@ function CurlFetch:download(url, path, opts)
     if header_path then os.remove(header_path) end
     local size = file_size(path)
     -- Older curl only enforces --max-filesize against a Content-Length.
-    if opts.max_bytes and size > opts.max_bytes then
+    if max_bytes and size > max_bytes then
         os.remove(path)
         return 0, "file too large"
     end
@@ -364,6 +391,8 @@ KoreaderFetch.__index = KoreaderFetch
 
 function KoreaderFetch:get(url, opts)
     opts = opts or {}
+    local timeout = parse_timeout(opts.timeout, DEFAULT_TIMEOUT, false)
+    if not timeout then return nil, "invalid timeout" end
     local ltn12 = require("ltn12")
     local socketutil = require("socketutil")
     local headers = conditional_headers({ ["User-Agent"] = self.user_agent }, opts)
@@ -372,7 +401,7 @@ function KoreaderFetch:get(url, opts)
     -- follow one across schemes -- and http -> https is the commonest
     -- redirect a feed has. It would also hide the hop codes we need.
     local current, hops, last_code = url, {}, nil
-    socketutil:set_timeout(opts.timeout or DEFAULT_TIMEOUT, opts.timeout or DEFAULT_TIMEOUT)
+    socketutil:set_timeout(timeout, timeout)
     while true do
         local scheme = http_scheme(current)
         if not scheme then
@@ -440,6 +469,10 @@ function KoreaderFetch:download(url, path, opts)
     if not scheme then return file_size(path), "unsupported protocol" end
     local extra = extra_headers(opts.headers)
     if extra == false then return file_size(path), "unsafe request header" end
+    local timeout = parse_timeout(opts.timeout, DEFAULT_TIMEOUT, false)
+    if not timeout then return file_size(path), "invalid timeout" end
+    local max_bytes, max_ok = parse_max_bytes(opts.max_bytes)
+    if not max_ok then return file_size(path), "invalid max_bytes" end
     local socketutil = require("socketutil")
     local client = scheme == "https" and require("ssl.https") or require("socket.http")
 
@@ -476,14 +509,14 @@ function KoreaderFetch:download(url, path, opts)
     end
     local sink = file_sink
     local too_large = false
-    if opts.max_bytes then
+    if max_bytes then
         -- Stops the transfer, rather than filling the disk, once a response
         -- outgrows what the caller will accept.
         local written, file_sink = already, sink
         sink = function(chunk, err)
             if chunk then
                 written = written + #chunk
-                if written > opts.max_bytes then
+                if written > max_bytes then
                     too_large = true
                     file_sink(nil)
                     return nil, "file too large"
@@ -495,7 +528,7 @@ function KoreaderFetch:download(url, path, opts)
 
     local redirect
     if extra then redirect = false end
-    socketutil:set_timeout(opts.timeout or DEFAULT_TIMEOUT, opts.timeout or DEFAULT_TIMEOUT)
+    socketutil:set_timeout(timeout, timeout)
     local called_ok, ok, code, response_headers = pcall(client.request, {
         url = url,
         method = "GET",
