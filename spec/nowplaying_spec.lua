@@ -370,4 +370,41 @@ describe("Speed and the poll", function()
             t.screen:close()
         end
     end)
+
+    it("does not write a resume position back when a poll reports playback ended", function()
+        local t = playing_at(1)
+        -- Simulate Listening:_on_state marking the episode played and clearing
+        -- its resume position when the backend reports EOF as error with "".
+        t.player:subscribe(function(state)
+            if state == "error" then
+                t.library:set_played(EPISODE, true)
+            end
+        end)
+        local orig_poll = t.backend.poll
+        t.backend.poll = function(self)
+            if clock.now >= 1 then
+                return { state = "error", error = "", elapsed = "1795", duration = "1800" }
+            end
+            return orig_poll(self)
+        end
+        UIManager.advance(1)
+        assert_.truthy(t.library:is_played(EPISODE))
+        assert_.equal(0, t.library:position(EPISODE), "poll wrote a resume position onto a finished episode")
+        assert_.nil_(t.screen.dialog)
+    end)
+
+    it("stops polling immediately if a player listener closes the screen during tick", function()
+        local t = playing_at(1)
+        local closed = false
+        t.player:subscribe(function()
+            if not closed and clock.now >= 1 then
+                closed = true
+                t.screen:close()
+            end
+        end)
+        UIManager.advance(1)
+        assert_.truthy(closed)
+        assert_.nil_(t.screen.dialog)
+        assert_.len(0, UIManager.tasks, "poll rescheduled itself after close during tick")
+    end)
 end)

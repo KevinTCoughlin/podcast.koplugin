@@ -707,9 +707,14 @@ function NowPlaying:_schedule_poll()
     self._poll = function()
         if not self.dialog then return end
         local state = self.player:tick()
+        if not self.dialog then return end
         self:refresh()
 
-        if Speed.save_due(self.saved_elapsed, self.player.status.elapsed) then
+        -- Do not write a resume position back after playback has ended:
+        -- Listening:_on_state marks a finished episode played and clears its
+        -- position, and a stopped/failed poll must not overwrite it.
+        if state ~= "stopped" and state ~= "error"
+            and Speed.save_due(self.saved_elapsed, self.player.status.elapsed) then
             self:_save_position()
         end
 
