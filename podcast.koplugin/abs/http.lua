@@ -96,7 +96,7 @@ end
 Http.checked_headers = checked_headers
 
 local function valid_url(url)
-    return type(url) == "string" and url:match("^https?://[^/%s]") ~= nil and not url:find("[%c%s]")
+    return type(url) == "string" and url:match("^https?://[^/%s?#:@]") ~= nil and not url:find("[%c%s]")
 end
 
 -- curl -------------------------------------------------------------------------

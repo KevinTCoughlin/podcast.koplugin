@@ -418,11 +418,11 @@ describe("Fetch (curl) option terminator and protocol restriction", function()
         end
         local ok, err = pcall(function()
             local fetch = Fetch.new("curl", { user_agent = "spec" })
-            fetch:get("--config=/etc/passwd")
+            fetch:get("https://example.com/feed.xml")
             assert_.truthy(seen_cmd, "expected curl command")
             assert_.contains(seen_cmd, "--proto '=http,https'")
             assert_.contains(seen_cmd, "--proto-redir '=http,https'")
-            assert_.contains(seen_cmd, " -- '--config=/etc/passwd'")
+            assert_.contains(seen_cmd, " -- 'https://example.com/feed.xml'")
         end)
         io.popen = real_popen
         if not ok then error(err, 0) end
@@ -438,11 +438,11 @@ describe("Fetch (curl) option terminator and protocol restriction", function()
         local path = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-curl-dl-" .. tostring(os.time())
         local ok, err = pcall(function()
             local fetch = Fetch.new("curl", { user_agent = "spec" })
-            fetch:download("--config=/etc/passwd", path)
+            fetch:download("https://example.com/ep.mp3", path)
             assert_.truthy(seen_cmd, "expected curl command")
             assert_.contains(seen_cmd, "--proto '=http,https'")
             assert_.contains(seen_cmd, "--proto-redir '=http,https'")
-            assert_.contains(seen_cmd, " -- '--config=/etc/passwd'")
+            assert_.contains(seen_cmd, " -- 'https://example.com/ep.mp3'")
         end)
         os.execute = real_execute
         os.remove(path)
@@ -482,13 +482,60 @@ describe("Fetch (luasocket) protocol restriction", function()
     end
 
     it("refuses non-http(s) URLs in get without calling a client", function()
-        for _, bad in ipairs({ "file:///etc/passwd", "ftp://x.org/feed", "javascript:alert(1)", "http:///empty" }) do
+        for _, bad in ipairs({
+            "file:///etc/passwd", "ftp://x.org/feed", "javascript:alert(1)", "http:///empty",
+            "http://", "http://?token=1", "http://#frag", "http://:8080/feed", "http://@x.org/feed",
+            "https://x.org/feed\r\nX-Injected: 1", "https://x.org/a b",
+        }) do
             with_split_sockets({}, function(fetch, calls)
                 local body, err = fetch:get(bad)
                 assert_.nil_(body)
                 assert_.equal("unsupported protocol", err)
                 assert_.len(0, calls, "client called for " .. bad)
             end)
+        end
+    end)
+
+    it("refuses non-http(s), hostless, and control-char URLs in CurlFetch and abs.http", function()
+        local bad_urls = {
+            "file:///etc/passwd",
+            "ftp://x.org/feed",
+            "http://",
+            "http:///empty",
+            "http://?token=1",
+            "http://#frag",
+            "http://:8080/feed",
+            "http://@x.org/feed",
+            "https://x.org/feed\r\nX-Injected: 1",
+            "https://x.org/a b",
+            "--config=/etc/passwd",
+        }
+        local curl = Fetch.new("curl", { user_agent = "spec" })
+        local real_popen, real_execute = io.popen, os.execute
+        local spawned = false
+        io.popen = function() spawned = true return nil end
+        os.execute = function() spawned = true return 1 end
+        local ok, err = pcall(function()
+            for _, bad in ipairs(bad_urls) do
+                local body, get_err = curl:get(bad)
+                assert_.nil_(body, "curl:get accepted " .. bad)
+                assert_.equal("unsupported protocol", get_err, bad)
+                local size, dl_err = curl:download(bad, "/tmp/kopod-should-not-exist.mp3")
+                assert_.equal(0, size, "curl:download accepted " .. bad)
+                assert_.equal("unsupported protocol", dl_err, bad)
+            end
+            assert_.falsy(spawned, "curl must not be spawned for invalid URLs")
+        end)
+        io.popen, os.execute = real_popen, real_execute
+        if not ok then error(err, 0) end
+
+        local Http = require("abs.http")
+        local abs_curl = Http.new("curl", { user_agent = "spec" })
+        for _, bad in ipairs({ "http://?token=1", "http://#frag", "http://:8080/api", "http://@x.org/api" }) do
+            local code, body, req_err = abs_curl:request{ url = bad }
+            assert_.nil_(code, "abs.http accepted " .. bad)
+            assert_.nil_(body)
+            assert_.equal("not an http(s) URL", req_err, bad)
         end
     end)
 

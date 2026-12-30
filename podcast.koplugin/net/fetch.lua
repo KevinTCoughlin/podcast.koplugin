@@ -186,11 +186,21 @@ end
 
 Fetch.truncate = truncate
 
+--- The lowercase scheme when `url` is http or https with a host and no control
+-- characters or whitespace, else nil.
+local function http_scheme(url)
+    if type(url) ~= "string" then return nil end
+    if url:find("[%c%s]") then return nil end
+    local scheme = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://[^/%s?#:@]")
+    return scheme and scheme:lower() or nil
+end
+
 local CurlFetch = {}
 CurlFetch.__index = CurlFetch
 
 function CurlFetch:get(url, opts)
     opts = opts or {}
+    if not http_scheme(url) then return nil, "unsupported protocol" end
     local temp = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-" .. tostring(math.random(1e9))
     local body_path, header_path = temp, temp .. ".headers"
     local parts = {
@@ -274,6 +284,7 @@ end
 -- sent with the request (see the top of this file).
 function CurlFetch:download(url, path, opts)
     opts = opts or {}
+    if not http_scheme(url) then return file_size(path), "unsupported protocol" end
     local headers = extra_headers(opts.headers)
     if headers == false then return file_size(path), "unsafe request header" end
     local already = file_size(path)
@@ -345,13 +356,6 @@ function CurlFetch:download(url, path, opts)
         return 0, "server returned an empty file"
     end
     return size, nil
-end
-
---- The lowercase scheme when `url` is http or https with a host, else nil.
-local function http_scheme(url)
-    if type(url) ~= "string" then return nil end
-    local scheme = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://[^/%s]")
-    return scheme and scheme:lower() or nil
 end
 
 local KoreaderFetch = {}
