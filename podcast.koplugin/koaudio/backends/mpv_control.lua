@@ -70,6 +70,14 @@ local function write_status()
     os.rename(tmp, status_path)
 end
 
+local function finite_number(value)
+    value = tonumber(value)
+    if not value or value ~= value or value == math.huge or value == -math.huge then
+        return nil
+    end
+    return value
+end
+
 local function apply(verb, arg)
     if verb == "pause" then
         mp.set_property_bool("pause", true)
@@ -80,13 +88,16 @@ local function apply(verb, arg)
     elseif verb == "stop" then
         mp.commandv("quit")
     elseif verb == "volume" then
-        local n = tonumber(arg)
-        if n then mp.set_property_number("volume", n) end
+        local n = finite_number(arg)
+        if n then
+            if n < 0 then n = 0 elseif n > 100 then n = 100 end
+            mp.set_property_number("volume", n)
+        end
     elseif verb == "seek" then
-        local n = tonumber(arg)
+        local n = finite_number(arg)
         if n then mp.commandv("seek", tostring(n), "relative") end
     elseif verb == "seek_to" then
-        local n = tonumber(arg)
+        local n = finite_number(arg)
         if n then mp.commandv("seek", tostring(n), "absolute") end
     elseif verb == "speed" then
         local n = tonumber(arg)

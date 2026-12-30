@@ -132,6 +132,127 @@ describe("mpv_control playback speed", function()
         assert_.equal("1.500", status.speed)
         assert_.equal("90", status.elapsed)
     end)
+
+    it("rejects non-finite volume/seek args and clamps volume to 0..100", function()
+        local properties = { volume = 40 }
+        local seeks = {}
+        local commands = STATUS .. ".command"
+        local timers = {}
+        local mp = {
+            get_property_native = function() return {} end,
+            get_property_bool = function(name) return properties[name] == true end,
+            get_property = function(name) return properties[name] end,
+            get_property_number = function(name) return properties[name] end,
+            set_property_bool = function(name, value) properties[name] = value end,
+            set_property_number = function(name, value) properties[name] = value end,
+            commandv = function(...) seeks[#seeks + 1] = { ... } end,
+            observe_property = function() end,
+            add_periodic_timer = function(_, fn) timers[#timers + 1] = fn end,
+            register_event = function() end,
+        }
+        local fake_os = setmetatable({
+            getenv = function(name)
+                if name == "KOAUDIO_STATUS" then return STATUS end
+                if name == "KOAUDIO_COMMAND" then return commands end
+            end,
+        }, { __index = os })
+        local chunk = assert(loadfile(SCRIPT))
+        setfenv(chunk, setmetatable({ mp = mp, os = fake_os }, { __index = _G }))
+        chunk()
+
+        local handle = assert(io.open(commands, "w"))
+        handle:write("1 volume nan\n2 volume inf\n3 volume -inf\n4 seek nan\n5 seek_to inf\n6 volume 150\n7 volume -5\n8 seek 10\n")
+        handle:close()
+        timers[2]()
+        os.remove(commands)
+        os.remove(STATUS)
+
+        assert_.equal(0, properties.volume, "volume must be clamped to 0..100 and ignore non-finite values")
+        assert_.len(1, seeks, "non-finite seek/seek_to must be ignored")
+        assert_.equal("seek", seeks[1][1])
+        assert_.equal("10", seeks[1][2])
+        assert_.equal("relative", seeks[1][3])
+    end)
+end)
+
+describe("koaudio backend send() and numeric validation", function()
+    local function with_backend(module_name, fn)
+        local mod = require(module_name)
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-send-" .. tostring(os.time())
+            .. "-" .. tostring(math.random(1e6))
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local backend = mod.new({ runtime_dir = dir })
+        backend.pid = 12345
+        local ok, err = pcall(fn, backend)
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end
+
+    it("rejects unsafe verbs and control characters in send() without writing or bumping seq", function()
+        for _, module_name in ipairs({ "koaudio.backends.mpv", "koaudio.backends.gstreamer" }) do
+            with_backend(module_name, function(backend)
+                for _, case in ipairs({
+                    { "stop\n99 loadfile", "http://x" },
+                    { "bad verb", "" },
+                    { "", "arg" },
+                    { "loadfile", "http://x\n99 stop" },
+                    { "loadfile", "http://x\r99 volume 100" },
+                    { "loadfile", "http://x\0nul" },
+                    { "loadfile", "http://x\tbad" },
+                }) do
+                    local ok, err = backend:send(case[1], case[2])
+                    assert_.falsy(ok, module_name .. " accepted " .. tostring(case[1]))
+                    assert_.truthy(err)
+                    assert_.equal(0, backend.seq, module_name .. " bumped seq on rejected command")
+                end
+                assert_.nil_(Util.read_file(backend.command_path), module_name .. " created command file on rejection")
+                assert_.truthy(backend:send("volume", 50))
+                assert_.equal(1, backend.seq)
+                assert_.equal("1 volume 50\n", Util.read_file(backend.command_path))
+            end)
+        end
+    end)
+
+    it("does not increment seq when command file cannot be opened", function()
+        for _, module_name in ipairs({ "koaudio.backends.mpv", "koaudio.backends.gstreamer" }) do
+            with_backend(module_name, function(backend)
+                backend.command_path = "/nonexistent-dir-kopod/koaudio.command"
+                local ok, err = backend:send("pause")
+                assert_.falsy(ok)
+                assert_.equal("cannot write command file", err)
+                assert_.equal(0, backend.seq)
+            end)
+        end
+    end)
+
+    it("rejects non-finite numbers in MpvBackend setters and sanitizes play opts", function()
+        with_backend("koaudio.backends.mpv", function(backend)
+            for _, bad in ipairs({ 0 / 0, math.huge, -math.huge, "nan", "inf" }) do
+                assert_.falsy(backend:set_volume(bad))
+                assert_.falsy(backend:set_speed(bad))
+                assert_.falsy(backend:seek(bad))
+                assert_.falsy(backend:seek_to(bad))
+            end
+            assert_.equal(0, backend.seq)
+            assert_.nil_(Util.read_file(backend.command_path))
+        end)
+
+        local Mpv = require("koaudio.backends.mpv")
+        local dir = (os.getenv("TMPDIR") or "/tmp") .. "/kopod-spec-mpv-nan-" .. tostring(os.time())
+        os.execute("mkdir -p " .. Util.shell_escape(dir))
+        local backend = Mpv.new({ runtime_dir = dir })
+        local real_execute = os.execute
+        local seen_cmd
+        os.execute = function(cmd) seen_cmd = cmd return 0 end
+        local ok, err = pcall(function()
+            backend:play({ url = "https://example.com/ep.mp3", kind = "file" }, { volume = 0 / 0, speed = math.huge })
+            assert_.contains(seen_cmd, "--volume=70")
+            assert_.contains(seen_cmd, "--speed=1.000")
+        end)
+        os.execute = real_execute
+        os.execute("rm -rf " .. Util.shell_escape(dir))
+        if not ok then error(err, 0) end
+    end)
 end)
 
 describe("koaudio Util.pid_alive", function()
