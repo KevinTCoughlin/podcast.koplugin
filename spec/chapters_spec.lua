@@ -194,6 +194,42 @@ describe("ID3 chapters", function()
         end
     end)
 
+    it("undoes ID3v2.4 unsynchronisation before stripping grouping and data length indicator", function()
+        local function be32(n)
+            return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256,
+                math.floor(n / 256) % 256, n % 256)
+        end
+        local function ss32(n)
+            return string.char(math.floor(n / 2097152) % 128, math.floor(n / 16384) % 128,
+                math.floor(n / 128) % 128, n % 128)
+        end
+        -- Grouping byte 0xFF before DLI starting with 0x00 becomes FF 00 00 when unsynchronised.
+        local tit2_payload = "\255\0\0\0\6\3Intro"
+        local tit2_enc = (tit2_payload:gsub("\255", "\255\0"))
+        local tit2 = "TIT2" .. ss32(#tit2_enc) .. "\0\67" .. tit2_enc -- 0x43 = group|unsync|dli
+        local chap_payload = "\255\0\0\0\20c1\0" .. be32(5000) .. be32(10000)
+            .. be32(0xffffffff) .. be32(0xffffffff) .. tit2
+        local chap_enc = (chap_payload:gsub("\255", "\255\0"))
+        local ctoc_body = "toc\0\3\1c1\0"
+        local ctoc = "CTOC" .. ss32(#ctoc_body) .. "\0\0" .. ctoc_body
+
+        -- Frame-level unsynchronisation (0x43 = grouping | unsync | DLI).
+        local chap_frame = "CHAP" .. ss32(#chap_enc) .. "\0\67" .. chap_enc
+        local tag_frame_unsync = "ID3\4\0\0" .. ss32(#chap_frame + #ctoc) .. chap_frame .. ctoc
+        local list1 = assert(Id3.chapters_from_string(tag_frame_unsync), "frame-level unsync")
+        assert_.len(1, list1)
+        assert_.equal(5, list1[1].start)
+        assert_.equal("Intro", list1[1].title)
+
+        -- Tag-level unsynchronisation (tag flag 0x80, frame flag 0x41 = grouping | DLI).
+        local chap_tag_unsync = "CHAP" .. ss32(#chap_enc) .. "\0\65" .. chap_enc
+        local tag_level_unsync = "ID3\4\0\128" .. ss32(#chap_tag_unsync + #ctoc) .. chap_tag_unsync .. ctoc
+        local list2 = assert(Id3.chapters_from_string(tag_level_unsync), "tag-level unsync")
+        assert_.len(1, list2)
+        assert_.equal(5, list2[1].start)
+        assert_.equal("Intro", list2[1].title)
+    end)
+
     it("skips large frames without reading them", function()
         local picture = ("p"):rep(3 * 1024 * 1024)
         local tag = Builder.tag{ chapters = { { start = 0, title = "A", picture = ("q"):rep(200000) },
