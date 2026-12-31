@@ -206,7 +206,9 @@ start_pipeline() {
             # pipe. Byte-accurate only for constant bitrate, which is what the
             # caller's byte rate assumes; mpegaudioparse resynchronises to the
             # next frame header, so a mid-frame landing costs at most one frame.
-            skip=$(( OFFSET * BYTE_RATE / 4096 ))
+            # Divide OFFSET before multiplying so large OFFSET*BYTE_RATE cannot
+            # overflow signed 64-bit (or 32-bit at ~2 GB) shell arithmetic.
+            skip=$(( (OFFSET / 4096) * BYTE_RATE + ((OFFSET % 4096) * BYTE_RATE) / 4096 ))
             spawn "dd if=$url bs=4096 skip=$skip 2>/dev/null | gst-launch-1.0 -q fdsrc fd=0 ! $chain"
         else
             OFFSET=0
@@ -324,7 +326,10 @@ restart_at() {
     # seek has not landed yet" from "the seek did nothing".
     set_state buffering
     stop_pipeline
-    start_pipeline
+    if ! start_pipeline; then
+        [ "$STATE" = error ] || set_state error
+        WANT_EXIT=1
+    fi
 }
 
 apply_command() {
@@ -373,7 +378,9 @@ apply_command() {
         seek)
             if [ "$KIND" = file ] && [ "$BYTE_RATE" -gt 0 ]; then
                 delta=$(normalize_int "$arg") || return 0
-                restart_at $(( $(current_position) + delta ))
+                target=$(( $(current_position) + delta ))
+                [ "$target" -gt 9999999999 ] && target=9999999999
+                restart_at "$target"
             fi
             ;;
         seek_to)
@@ -424,7 +431,10 @@ trap 'WANT_EXIT=1' TERM INT
 
 : > "$LOG" 2>/dev/null
 set_state opening
-start_pipeline || exit 1
+if ! start_pipeline; then
+    [ "$STATE" = error ] || set_state error
+    exit 1
+fi
 
 while [ "$WANT_EXIT" = 0 ]; do
     read_commands

@@ -123,10 +123,31 @@ local function available_elements()
     return elements
 end
 
+local function valid_sink(name)
+    if type(name) ~= "string" or name == "" then return false end
+    if name:find("^ ") or name:find(" $") or name:find("  ", 1, true) then return false end
+    local first = true
+    for tok in name:gmatch("[^ ]+") do
+        if first then
+            first = false
+            if not tok:match("^[A-Za-z0-9_][A-Za-z0-9_.-]*$") then return false end
+        else
+            local k, v = tok:match("^([A-Za-z0-9_-]+)=([A-Za-z0-9_.:,+%-]+)$")
+            if not k or not v then return false end
+        end
+    end
+    return not first
+end
+
 --- The sink this platform outputs through, or nil plus why not.
 local function choose_sink(elements)
     local forced = os.getenv("KOAUDIO_SINK")
-    if forced and forced ~= "" then return forced end
+    if forced and forced ~= "" then
+        if not valid_sink(forced) then
+            return nil, "invalid sink element name"
+        end
+        return forced
+    end
 
     local plat = platform()
     if plat == "kobo" then
@@ -232,19 +253,31 @@ function GstBackend:send(verb, arg)
     return true
 end
 
+local function finite_number(value)
+    value = tonumber(value)
+    if not value or value ~= value or value == math.huge or value == -math.huge then
+        return nil
+    end
+    return value
+end
+
+local MAX_CONTROL_INT = 9999999999
+
 --- Bytes per second for a file, from the size on disk and the duration the
 -- caller knows. Constant-bitrate arithmetic: good enough to land within a frame
 -- on a podcast, and the only arithmetic available without decoding the file.
 local function byte_rate(item)
     if not item or item.kind ~= "file" then return 0 end
-    local duration = tonumber(item.duration or 0) or 0
-    if duration <= 0 then return 0 end
+    local duration = finite_number(item.duration)
+    if not duration or duration <= 0 then return 0 end
     local f = io.open(item.url, "rb")
     if not f then return 0 end
     local size = f:seek("end")
     f:close()
     if not size or size <= 0 then return 0 end
-    return math.floor(size / duration)
+    local rate = finite_number(math.floor(size / duration))
+    if not rate or rate <= 0 or rate > MAX_CONTROL_INT then return 0 end
+    return rate
 end
 
 --- Kills a pipeline left behind by a previous session. On MTK Kobo this is not
@@ -282,6 +315,8 @@ function GstBackend:play(item, opts)
         if not chosen then return false, why end
         sink = chosen
         self.sink = sink
+    elseif not valid_sink(sink) then
+        return false, "invalid sink element name"
     end
 
     local fetch = "none"
@@ -299,10 +334,11 @@ function GstBackend:play(item, opts)
     local f = io.open(self.command_path, "w")
     if f then f:close() end
     os.remove(self.status_path)
+    os.remove(self.pid_path)
     self.seq = 0
 
-    local volume = Util.clamp(tonumber(opts.volume or self.volume) or 70, 0, 100)
-    local start_at = math.floor(tonumber(item.position or 0) or 0)
+    local volume = math.floor(Util.clamp(finite_number(opts.volume) or finite_number(self.volume) or 70, 0, 100))
+    local start_at = math.floor(Util.clamp(finite_number(item.position) or 0, 0, MAX_CONTROL_INT))
 
     local cmd = string.format(
         "KOAUDIO_STATUS=%s KOAUDIO_COMMAND=%s KOAUDIO_LOG=%s KOAUDIO_URL=%s "
@@ -352,20 +388,12 @@ end
 function GstBackend:pause() return self:send("pause") end
 function GstBackend:resume() return self:send("resume") end
 
-local function finite_number(value)
-    value = tonumber(value)
-    if not value or value ~= value or value == math.huge or value == -math.huge then
-        return nil
-    end
-    return value
-end
-
 --- Accepted and recorded, but it cannot take effect until the pipeline is next
 -- built. Saying so beats a silent no-op.
 function GstBackend:set_volume(level)
     level = finite_number(level)
     if not level then return false, "invalid volume" end
-    level = Util.clamp(level, 0, 100)
+    level = math.floor(Util.clamp(level, 0, 100))
     self.volume = level
     return self:send("volume", level)
 end
@@ -374,10 +402,16 @@ local function seek_refusal(self)
     if not self.item or self.item.kind ~= "file" then
         return "cannot seek a live stream"
     end
-    if (self.byte_rate or 0) <= 0 then
+    local rate = finite_number(self.byte_rate)
+    if not rate or rate <= 0 or rate > MAX_CONTROL_INT then
         return "cannot seek without a known duration for this file"
     end
     return nil
+end
+
+local function format_control_int(value)
+    if value == 0 then value = 0 end
+    return string.format("%.0f", value)
 end
 
 function GstBackend:seek(seconds)
@@ -385,7 +419,8 @@ function GstBackend:seek(seconds)
     if why then return false, why end
     seconds = finite_number(seconds)
     if not seconds then return false, "invalid seek offset" end
-    return self:send("seek", math.floor(seconds))
+    local clamped = math.floor(Util.clamp(seconds, -MAX_CONTROL_INT, MAX_CONTROL_INT))
+    return self:send("seek", format_control_int(clamped))
 end
 
 function GstBackend:seek_to(seconds)
@@ -393,7 +428,8 @@ function GstBackend:seek_to(seconds)
     if why then return false, why end
     seconds = finite_number(seconds)
     if not seconds then return false, "invalid seek offset" end
-    return self:send("seek_to", math.floor(seconds))
+    local clamped = math.floor(Util.clamp(seconds, 0, MAX_CONTROL_INT))
+    return self:send("seek_to", format_control_int(clamped))
 end
 
 --- Non-blocking: one file read, as the interface requires.
