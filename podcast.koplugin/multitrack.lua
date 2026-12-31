@@ -167,11 +167,20 @@ function Optional:seek_to(seconds)
     local index, offset = Timeline.locate(book.tracks, seconds)
     if index == book.index and not book.pending then
         local from = book.last or 0
+        local prev_target, prev_settle, prev_last = book.target, book.settle, book.last
         book.target = Timeline.position(book.tracks, index, offset)
         book.settle = MultiTrack.SETTLE_POLLS
         book.last = offset
-        if self.inner.seek_to then return self.inner:seek_to(offset) end
-        return self.inner:seek(offset - from)
+        local ok, err
+        if self.inner.seek_to then
+            ok, err = self.inner:seek_to(offset)
+        else
+            ok, err = self.inner:seek(offset - from)
+        end
+        if not ok then
+            book.target, book.settle, book.last = prev_target, prev_settle, prev_last
+        end
+        return ok, err
     end
     return self:_open(index, offset)
 end
@@ -226,7 +235,8 @@ function MultiTrack:poll()
     if state == "stopped" or state == "error" then
         local message = status.error
         local finished = state == "stopped" or message == nil or message == ""
-        local near_end = (book.last or 0) >= track.duration - MultiTrack.END_TOLERANCE
+        local tolerance = math.min(MultiTrack.END_TOLERANCE, track.duration / 2)
+        local near_end = (book.last or 0) >= track.duration - tolerance
         if finished and near_end and not book.pending then
             if book.index < #book.tracks then
                 local ok, err = self:_open(book.index + 1, 0)
