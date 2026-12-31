@@ -98,14 +98,15 @@ local function each_subframe(bytes, at, stop, major, visit)
     end
 end
 
-local function frame_body(body, major, format_flags)
+local function frame_body(body, major, format_flags, tag_unsync)
     -- v2.4: 0x40 grouping, 0x08 compression, 0x04 encryption, 0x02
-    -- unsynchronisation, 0x01 data length indicator.
+    -- unsynchronisation, 0x01 data length indicator. Unsynchronisation wraps
+    -- the whole frame body, including grouping and DLI bytes, so undo it first.
     if major == 4 then
         if format_flags % 16 >= 4 then return nil end
+        if format_flags % 4 >= 2 or tag_unsync then body = unsynchronise(body) end
         if format_flags >= 0x40 and format_flags % 0x80 >= 0x40 then body = body:sub(2) end
         if format_flags % 2 == 1 then body = body:sub(5) end
-        if format_flags % 4 >= 2 then body = unsynchronise(body) end
     else
         -- v2.3: 0x80 compression, 0x40 encryption, 0x20 grouping.
         if format_flags >= 0x40 then return nil end
@@ -217,12 +218,9 @@ function Id3.chapters(read)
         if (id == "CHAP" or id == "CTOC") and size > 0 then
             local body = take(body_at, math.min(size, Id3.MAX_FRAME_READ))
             if not body then break end
-            body = frame_body(body, major, frame_header:byte(10))
             -- v2.4 says the tag flag means every frame is unsynchronised, and
             -- some writers set only that.
-            if body and major == 4 and flags >= 0x80 and frame_header:byte(10) % 4 < 2 then
-                body = unsynchronise(body)
-            end
+            body = frame_body(body, major, frame_header:byte(10), flags >= 0x80)
             if body then
                 if id == "CHAP" then
                     read_chap(body, major, chapters)
