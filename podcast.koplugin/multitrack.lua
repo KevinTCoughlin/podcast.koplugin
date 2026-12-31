@@ -103,6 +103,8 @@ function MultiTrack:_open(index, offset)
     elseif type(book.item.headers) == "table" then
         item.headers = book.item.headers
     end
+    local prev_index, prev_last, prev_target = book.index, book.last, book.target
+    local prev_pending, prev_settle, prev_playing = book.pending, book.settle, book.playing
     book.index = index
     book.last = offset
     book.target = track.start + offset
@@ -111,7 +113,11 @@ function MultiTrack:_open(index, offset)
     book.settle = nil
     book.playing = false
     local ok, err = self.inner:play(item, { volume = self.volume, speed = self.speed })
-    if not ok then return false, err end
+    if not ok then
+        book.index, book.last, book.target = prev_index, prev_last, prev_target
+        book.pending, book.settle, book.playing = prev_pending, prev_settle, prev_playing
+        return false, err
+    end
     return true
 end
 
@@ -234,6 +240,7 @@ function MultiTrack:poll()
                     return { state = "buffering", elapsed = self:_position(), duration = book.total }
                 end
                 out.state, out.error = "error", tostring(err or "could not open the next file")
+                out.elapsed = self:_position()
             else
                 out.elapsed = book.total
                 book.last = track.duration

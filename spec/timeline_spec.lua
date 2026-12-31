@@ -406,4 +406,36 @@ describe("MultiTrack: a book of several files as one", function()
         assert_.equal("signed out", err)
         assert_.nil_(player.backend:current())
     end)
+
+    it("restores book state when opening another file fails during seek_to or transition", function()
+        local player, backend, item = book_player({ 90, 100 })
+        player:play(item)
+        backend:opens(0)
+        player:tick()
+        backend:at(30)
+        player:tick()
+
+        -- Cross-track seek fails in the inner backend: book state must stay on track 1 at 30 s.
+        backend.play = function() return false, "cannot open file" end
+        local ok, err = player.backend:seek_to(130)
+        assert_.falsy(ok)
+        assert_.equal("cannot open file", err)
+        local book = player.backend:current()
+        assert_.equal(1, book.index)
+        assert_.equal(30, book.last)
+        assert_.nil_(book.pending)
+        assert_.truthy(book.playing)
+
+        -- Automatic transition to track 2 fails at end of track 1: state stays
+        -- on track 1 and poll() reports the global book position instead of raw elapsed.
+        backend:at(88)
+        player:tick()
+        backend.status = { state = "stopped", elapsed = 0 }
+        player:tick()
+        assert_.equal("error", player.state)
+        assert_.equal("cannot open file", player.status.error)
+        assert_.equal(88, player.status.elapsed)
+        assert_.equal(1, book.index)
+        assert_.equal(88, book.last)
+    end)
 end)
