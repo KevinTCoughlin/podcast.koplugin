@@ -34,6 +34,22 @@ Player.STATES = {
 Player.SPEED_MIN = 0.25
 Player.SPEED_MAX = 4
 
+local function finite_number(value)
+    value = tonumber(value)
+    if not value or value ~= value or value == math.huge or value == -math.huge then
+        return nil
+    end
+    return value
+end
+
+local function normalize_volume(value)
+    value = finite_number(value)
+    if not value then return nil end
+    if value < 0 then return 0 end
+    if value > 100 then return 100 end
+    return value
+end
+
 function Player.new(opts)
     opts = opts or {}
 
@@ -52,9 +68,11 @@ function Player.new(opts)
         state = "stopped",
         item = nil,
         status = {},
-        volume = opts.volume or 70,
+        volume = normalize_volume(opts.volume) or 70,
         speed = Player.normalize_speed(opts.speed) or 1,
         listeners = {},
+        _next_listener = 0,
+        _play_token = 0,
     }, Player)
 
     if not self.backend and backend_module then
@@ -87,9 +105,10 @@ end
 --- Registers a callback invoked on every state or metadata change.
 -- Returns an unsubscribe function.
 function Player:subscribe(listener)
-    self.listeners[#self.listeners + 1] = listener
-    local index = #self.listeners
-    return function() self.listeners[index] = nil end
+    local id = (self._next_listener or 0) + 1
+    self._next_listener = id
+    self.listeners[id] = listener
+    return function() self.listeners[id] = nil end
 end
 
 function Player:_emit()
@@ -118,13 +137,18 @@ function Player:play(item)
     item = item or {}
     item.kind = item.kind or "stream"
 
+    local token = (self._play_token or 0) + 1
+    self._play_token = token
     self.item = item
     self.status = {}
     self:_set_state("opening")
+    -- A listener may have stopped the player or started another item.
+    if self._play_token ~= token then return false, "playback cancelled" end
 
     -- A live stream always plays at 1x: there is nothing ahead to play faster.
     local speed = (item.kind ~= "stream" and self:capabilities().speed) and self.speed or 1
     local ok, err = self.backend:play(item, { volume = self.volume, speed = speed })
+    if self._play_token ~= token then return false, "playback cancelled" end
     if not ok then
         self:_set_state("error", { error = err or "playback failed" })
         return false, err
@@ -133,6 +157,7 @@ function Player:play(item)
 end
 
 function Player:stop()
+    self._play_token = (self._play_token or 0) + 1
     if self.backend then self.backend:stop() end
     self.item = nil
     self:_set_state("stopped", {})
@@ -161,8 +186,8 @@ function Player:toggle()
 end
 
 function Player:set_volume(level)
-    level = tonumber(level) or self.volume
-    if level < 0 then level = 0 elseif level > 100 then level = 100 end
+    level = normalize_volume(level)
+    if not level then return self.volume end
     self.volume = level
     if self.backend and self.backend.set_volume then
         self.backend:set_volume(level)
