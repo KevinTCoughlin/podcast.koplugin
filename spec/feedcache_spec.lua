@@ -128,6 +128,43 @@ describe("FeedCache", function()
         assert_.nil_(FeedCache.new{ dir = dir, now = now }.feeds[URL])
     end)
 
+    it("rejects non-finite and negative metadata in index entries and is_fresh", function()
+        local now = clock()
+        local _, dir = fresh_cache(now)
+        local body_file = "00000001.xml"
+        local body_handle = assert(io.open(dir .. "/" .. body_file, "wb"))
+        body_handle:write(FEED_V1)
+        body_handle:close()
+
+        local bad_entries = {
+            nan_fetched = '{ file = "' .. body_file .. '", size = ' .. #FEED_V1 .. ', fetched_at = 0/0, max_age = 3600 }',
+            inf_fetched = '{ file = "' .. body_file .. '", size = ' .. #FEED_V1 .. ', fetched_at = 1/0, max_age = 3600 }',
+            nan_max_age = '{ file = "' .. body_file .. '", size = ' .. #FEED_V1 .. ', fetched_at = 1000000, max_age = 0/0 }',
+            neg_max_age = '{ file = "' .. body_file .. '", size = ' .. #FEED_V1 .. ', fetched_at = 1000000, max_age = -1 }',
+            nan_size = '{ file = "' .. body_file .. '", size = 0/0, fetched_at = 1000000, max_age = 3600 }',
+            neg_size = '{ file = "' .. body_file .. '", size = -1, fetched_at = 1000000, max_age = 3600 }',
+        }
+        for name, literal in pairs(bad_entries) do
+            local handle = assert(io.open(dir .. "/index.lua", "wb"))
+            handle:write('return { version = 1, feeds = { ["' .. URL .. '"] = ' .. literal .. ' } }')
+            handle:close()
+            local loaded = FeedCache.new{ dir = dir, now = now }
+            assert_.nil_(loaded.feeds[URL], "index entry accepted for " .. name)
+        end
+
+        -- Defense in depth: an in-memory entry with NaN or negative age/max_age
+        -- must never be treated as permanently fresh.
+        local cache = fresh_cache(now)
+        cache:get(fake_fetch({ ok(FEED_V1, { max_age = 600 }) }), URL)
+        cache.feeds[URL].fetched_at = 0 / 0
+        assert_.falsy(cache:is_fresh(URL), "NaN fetched_at must not be fresh")
+        cache.feeds[URL].fetched_at = now()
+        cache.feeds[URL].max_age = 0 / 0
+        assert_.falsy(cache:is_fresh(URL), "NaN max_age must not be fresh")
+        cache.feeds[URL].max_age = -10
+        assert_.falsy(cache:is_fresh(URL), "negative max_age must not be fresh")
+    end)
+
     it("does not send validators when the body file is missing or truncated", function()
         local now, advance = clock()
         local cache, dir = fresh_cache(now)

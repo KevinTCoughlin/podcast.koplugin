@@ -54,14 +54,18 @@ function FeedCache:_index_path()
     return self.dir .. "/index.lua"
 end
 
+local function finite(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
 --- An index entry is only trusted if every field has the type it should; a
 -- hand-edited or half-written index must not crash a fetch.
 local function valid_entry(entry)
     return type(entry) == "table"
         and type(entry.file) == "string" and entry.file:match("^[%w%-]+%.xml$") ~= nil
-        and type(entry.size) == "number"
-        and type(entry.fetched_at) == "number"
-        and (entry.max_age == nil or type(entry.max_age) == "number")
+        and finite(entry.size) and entry.size >= 0
+        and finite(entry.fetched_at)
+        and (entry.max_age == nil or (finite(entry.max_age) and entry.max_age >= 0))
         and (entry.etag == nil or type(entry.etag) == "string")
         and (entry.last_modified == nil or type(entry.last_modified) == "string")
         and (entry.final_url == nil or type(entry.final_url) == "string")
@@ -106,9 +110,12 @@ end
 -- Checks the index and the body file's size, not its contents.
 function FeedCache:is_fresh(url)
     local entry = self.feeds[url]
-    if not entry or not entry.max_age then return false end
+    if not entry or not finite(entry.max_age) or entry.max_age < 0
+        or not finite(entry.fetched_at) then
+        return false
+    end
     local age = self.now() - entry.fetched_at
-    if age < 0 then return false end
+    if not finite(age) or age < 0 then return false end
     if age >= math.min(entry.max_age, MAX_FRESH_SECONDS) then return false end
     return Fetch.file_size(self.dir .. "/" .. entry.file) == entry.size
 end
